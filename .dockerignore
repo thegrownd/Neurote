@@ -1,0 +1,13 @@
+# Exclude build outputs, git history, local secrets, and reference docs
+target/
+.git/
+.github/
+.env
+.env.*
+.local/
+*.key
+*.pem
+Folder data tentang apa itu neurote/
+README.md
+AGENTS.md
+docker-compose.yml

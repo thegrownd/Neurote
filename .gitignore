@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Local environment & secret files (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+.local/
+*.key
+*.pem
+
+# IDE & OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

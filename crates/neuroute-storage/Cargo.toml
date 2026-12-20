@@ -1,0 +1,24 @@
+[package]
+name = "neuroute-storage"
+description = "PostgreSQL storage pool, migrations, and repository implementations for NEUROUTE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+neuroute-core.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+url.workspace = true
+uuid.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "neuroute-server"
+description = "NEUROUTE HTTP gateway server binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "neuroute-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+dotenvy.workspace = true
+neuroute-config.workspace = true
+neuroute-gateway.workspace = true
+neuroute-observability.workspace = true
+neuroute-storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true

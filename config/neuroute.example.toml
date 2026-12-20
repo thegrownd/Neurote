@@ -1,0 +1,25 @@
+# NEUROUTE Configuration File Example (TOML)
+# Environment variables always override values loaded from this file.
+# YAML (.yaml / .yml) is also supported using the same structure.
+
+env = "development"
+
+[server]
+host = "127.0.0.1"
+port = 8080
+request_body_limit_bytes = 2097152 # 2 MiB
+shutdown_timeout_secs = 30
+readiness_timeout_ms = 2000
+
+[database]
+# Prefer supplying DATABASE_URL via environment variable instead of storing credentials in files.
+max_connections = 10
+acquire_timeout_ms = 5000
+run_migrations = true
+
+[logging]
+level = "info"
+
+[security]
+# Prefer supplying NEUROUTE_MASTER_KEY_FILE via environment variable or mounted container secret.
+master_key_file = ".local/dev-master.key"

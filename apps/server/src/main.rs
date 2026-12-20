@@ -1,0 +1,134 @@
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use neuroute_config::AppConfig;
+use neuroute_gateway::{build_router, GatewayState};
+use neuroute_observability::redaction::redact_url_credentials;
+use neuroute_observability::{init_tracing, TracingConfig};
+use neuroute_storage::{DatabasePool, PoolConfig};
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("neuroute-server fatal error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    // Load local .env if present (never overrides already-set process environment variables).
+    let _ = dotenvy::dotenv();
+
+    let config = AppConfig::load().map_err(|err| err.to_string())?;
+
+    init_tracing(&TracingConfig {
+        env: config.env,
+        level: config.logging.level.as_str().to_owned(),
+    })
+    .map_err(|err| err.to_string())?;
+
+    let bind_addr = config.bind_address();
+    let redacted_db_url = redact_url_credentials(config.database.url.expose_secret());
+    let redacted_redis_url = config
+        .redis
+        .url
+        .as_ref()
+        .map(|url| redact_url_credentials(url.expose_secret()));
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        env = %config.env,
+        bind_addr = %bind_addr,
+        database_url = %redacted_db_url,
+        redis_url = ?redacted_redis_url,
+        master_key_file = %config.security.master_key_file.display(),
+        "starting NEUROUTE server"
+    );
+
+    let pool_config = PoolConfig {
+        max_connections: config.database.max_connections,
+        acquire_timeout: Duration::from_millis(config.database.acquire_timeout_ms),
+        readiness_timeout: Duration::from_millis(config.server.readiness_timeout_ms),
+    };
+
+    let db_pool = DatabasePool::connect(config.database.url.expose_secret(), &pool_config)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to connect to PostgreSQL");
+            format!("database connection failed: {err}")
+        })?;
+
+    tracing::info!("connected to PostgreSQL");
+
+    if config.database.run_migrations {
+        tracing::info!("running PostgreSQL database migrations");
+        db_pool.run_migrations().await.map_err(|err| {
+            tracing::error!(error = %err, "database migration failed");
+            format!("database migration failed: {err}")
+        })?;
+        tracing::info!("database migrations completed");
+    }
+
+    let state = GatewayState {
+        service_version: env!("CARGO_PKG_VERSION").to_owned(),
+        readiness: Arc::new(db_pool.clone()),
+    };
+
+    let router = build_router(state, config.server.request_body_limit_bytes);
+
+    let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
+        tracing::error!(bind_addr = %bind_addr, error = %err, "failed to bind TCP listener");
+        format!("failed to bind to {bind_addr}: {err}")
+    })?;
+
+    tracing::info!(bind_addr = %bind_addr, "NEUROUTE HTTP gateway listening");
+
+    let serve_result = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+
+    tracing::info!("shutting down NEUROUTE server and closing database pool");
+    db_pool.close().await;
+
+    serve_result.map_err(|err| format!("HTTP server error: {err}"))?;
+    tracing::info!("NEUROUTE server stopped cleanly");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %err, "failed to install Ctrl+C shutdown handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                let _ = stream.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to install SIGTERM shutdown handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {
+            tracing::info!("received Ctrl+C signal, initiating graceful shutdown");
+        }
+        () = terminate => {
+            tracing::info!("received SIGTERM signal, initiating graceful shutdown");
+        }
+    }
+}

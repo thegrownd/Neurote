@@ -1,0 +1,852 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
+use neuroute_core::types::{Environment, SecretString};
+use serde::Deserialize;
+use thiserror::Error;
+use url::Url;
+
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 8080;
+const DEFAULT_REQUEST_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_READINESS_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
+const DEFAULT_DB_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_DB_RUN_MIGRATIONS: bool = true;
+const MIN_MASTER_KEY_BYTES: usize = 32;
+
+/// Validated logging level (`NEUROUTE_LOG_LEVEL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LogLevel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "trace" => Ok(Self::Trace),
+            "debug" => Ok(Self::Debug),
+            "info" => Ok(Self::Info),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            other => Err(format!(
+                "invalid NEUROUTE_LOG_LEVEL '{other}': expected one of trace, debug, info, warn, error"
+            )),
+        }
+    }
+}
+
+/// Errors produced when loading or validating startup configuration.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read configuration file '{path}': {source}")]
+    FileRead {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("unsupported configuration file extension for '{0}': expected .toml, .yaml, or .yml")]
+    UnsupportedFormat(PathBuf),
+
+    #[error("failed to parse TOML configuration file '{path}': {source}")]
+    TomlParse {
+        path: PathBuf,
+        #[source]
+        source: Box<toml::de::Error>,
+    },
+
+    #[error("failed to parse YAML configuration file '{path}': {source}")]
+    YamlParse {
+        path: PathBuf,
+        #[source]
+        source: Box<serde_yaml_ng::Error>,
+    },
+
+    #[error("configuration validation failed:\n - {}", .0.join("\n - "))]
+    Validation(Vec<String>),
+}
+
+/// Validated root configuration for NEUROUTE.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub env: Environment,
+    pub server: ServerConfig,
+    pub database: DatabaseConfig,
+    pub redis: RedisConfig,
+    pub logging: LoggingConfig,
+    pub security: SecurityConfig,
+}
+
+impl AppConfig {
+    /// Loads configuration from optional `NEUROUTE_CONFIG_FILE` (YAML/TOML) overlaid with
+    /// process environment variables, then validates all settings before startup.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if the file cannot be read/parsed or validation fails.
+    pub fn load() -> Result<Self, ConfigError> {
+        let env_map: HashMap<String, String> = std::env::vars().collect();
+        Self::load_from_sources(None, &env_map)
+    }
+
+    /// Loads and validates configuration from an explicit optional config file path and an
+    /// injected environment variable map (deterministic and safe for parallel unit tests).
+    ///
+    /// Precedence: Safe Defaults < Config File (YAML/TOML) < Environment Variables.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if parsing or startup validation fails.
+    pub fn load_from_sources(
+        explicit_config_path: Option<&Path>,
+        env_map: &HashMap<String, String>,
+    ) -> Result<Self, ConfigError> {
+        let config_path = explicit_config_path.map(Path::to_path_buf).or_else(|| {
+            env_map
+                .get("NEUROUTE_CONFIG_FILE")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+
+        let file_cfg = match config_path {
+            Some(ref path) => load_file_config(path)?,
+            None => FileConfig::default(),
+        };
+
+        let mut errors = Vec::new();
+
+        // 1. NEUROUTE_ENV
+        let env = resolve_env(&file_cfg, env_map, &mut errors);
+
+        // 2. Server settings
+        let host = env_non_empty(env_map, "NEUROUTE_HOST")
+            .or_else(|| file_cfg.server.as_ref().and_then(|s| s.host.clone()))
+            .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+        validate_host(&host, &mut errors);
+
+        let port = resolve_port(&file_cfg, env_map, &mut errors);
+
+        let request_body_limit_bytes = resolve_usize(
+            env_map,
+            "NEUROUTE_REQUEST_BODY_LIMIT_BYTES",
+            file_cfg
+                .server
+                .as_ref()
+                .and_then(|s| s.request_body_limit_bytes),
+            DEFAULT_REQUEST_BODY_LIMIT_BYTES,
+            &mut errors,
+        );
+        if request_body_limit_bytes == 0 {
+            errors.push("server.request_body_limit_bytes must be greater than 0".to_owned());
+        }
+
+        let shutdown_timeout_secs = resolve_u64(
+            env_map,
+            "NEUROUTE_SHUTDOWN_TIMEOUT_SECS",
+            file_cfg
+                .server
+                .as_ref()
+                .and_then(|s| s.shutdown_timeout_secs),
+            DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+            &mut errors,
+        );
+        if shutdown_timeout_secs == 0 {
+            errors.push("server.shutdown_timeout_secs must be greater than 0".to_owned());
+        }
+
+        let readiness_timeout_ms = resolve_u64(
+            env_map,
+            "NEUROUTE_READINESS_TIMEOUT_MS",
+            file_cfg
+                .server
+                .as_ref()
+                .and_then(|s| s.readiness_timeout_ms),
+            DEFAULT_READINESS_TIMEOUT_MS,
+            &mut errors,
+        );
+        if readiness_timeout_ms == 0 {
+            errors.push("server.readiness_timeout_ms must be greater than 0".to_owned());
+        }
+
+        // 3. Database settings
+        let db_url_raw = env_non_empty(env_map, "DATABASE_URL")
+            .or_else(|| file_cfg.database.as_ref().and_then(|d| d.url.clone()));
+        let db_url = match db_url_raw {
+            Some(url_str) => {
+                validate_url_scheme(
+                    &url_str,
+                    "DATABASE_URL",
+                    &["postgres", "postgresql"],
+                    &mut errors,
+                );
+                SecretString::new(url_str)
+            }
+            None => {
+                errors
+                    .push("DATABASE_URL is required and must be a valid PostgreSQL URL".to_owned());
+                SecretString::new(String::new())
+            }
+        };
+
+        let max_connections = resolve_u32(
+            env_map,
+            "NEUROUTE_DB_MAX_CONNECTIONS",
+            file_cfg.database.as_ref().and_then(|d| d.max_connections),
+            DEFAULT_DB_MAX_CONNECTIONS,
+            &mut errors,
+        );
+        if max_connections == 0 {
+            errors.push("database.max_connections must be at least 1".to_owned());
+        }
+
+        let acquire_timeout_ms = resolve_u64(
+            env_map,
+            "NEUROUTE_DB_ACQUIRE_TIMEOUT_MS",
+            file_cfg
+                .database
+                .as_ref()
+                .and_then(|d| d.acquire_timeout_ms),
+            DEFAULT_DB_ACQUIRE_TIMEOUT_MS,
+            &mut errors,
+        );
+        if acquire_timeout_ms == 0 {
+            errors.push("database.acquire_timeout_ms must be greater than 0".to_owned());
+        }
+
+        let run_migrations = resolve_bool(
+            env_map,
+            "NEUROUTE_DB_RUN_MIGRATIONS",
+            file_cfg.database.as_ref().and_then(|d| d.run_migrations),
+            DEFAULT_DB_RUN_MIGRATIONS,
+            &mut errors,
+        );
+
+        // 4. Optional Redis URL
+        let redis_url = env_non_empty(env_map, "REDIS_URL")
+            .or_else(|| file_cfg.redis.as_ref().and_then(|r| r.url.clone()))
+            .map(|url_str| {
+                validate_url_scheme(&url_str, "REDIS_URL", &["redis", "rediss"], &mut errors);
+                SecretString::new(url_str)
+            });
+
+        // 5. Logging level
+        let log_level = resolve_log_level(&file_cfg, env_map, &mut errors);
+
+        // 6. Master encryption key file (NEUROUTE_MASTER_KEY_FILE)
+        let master_key_file_raw =
+            env_non_empty(env_map, "NEUROUTE_MASTER_KEY_FILE").or_else(|| {
+                file_cfg
+                    .security
+                    .as_ref()
+                    .and_then(|s| s.master_key_file.clone())
+            });
+        let master_key_file = match master_key_file_raw {
+            Some(path_str) => {
+                let path = PathBuf::from(path_str);
+                validate_master_key_file(&path, &mut errors);
+                path
+            }
+            None => {
+                errors.push(
+                    "NEUROUTE_MASTER_KEY_FILE is required and must point to a readable key file containing at least 32 bytes"
+                        .to_owned(),
+                );
+                PathBuf::new()
+            }
+        };
+
+        if !errors.is_empty() {
+            return Err(ConfigError::Validation(errors));
+        }
+
+        Ok(Self {
+            env,
+            server: ServerConfig {
+                host,
+                port,
+                request_body_limit_bytes,
+                shutdown_timeout_secs,
+                readiness_timeout_ms,
+            },
+            database: DatabaseConfig {
+                url: db_url,
+                max_connections,
+                acquire_timeout_ms,
+                run_migrations,
+            },
+            redis: RedisConfig { url: redis_url },
+            logging: LoggingConfig { level: log_level },
+            security: SecurityConfig { master_key_file },
+        })
+    }
+
+    #[must_use]
+    pub fn bind_address(&self) -> String {
+        format!("{}:{}", self.server.host, self.server.port)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub request_body_limit_bytes: usize,
+    pub shutdown_timeout_secs: u64,
+    pub readiness_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseConfig {
+    pub url: SecretString,
+    pub max_connections: u32,
+    pub acquire_timeout_ms: u64,
+    pub run_migrations: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RedisConfig {
+    pub url: Option<SecretString>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoggingConfig {
+    pub level: LogLevel,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecurityConfig {
+    pub master_key_file: PathBuf,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    env: Option<String>,
+    server: Option<FileServerConfig>,
+    database: Option<FileDatabaseConfig>,
+    redis: Option<FileRedisConfig>,
+    logging: Option<FileLoggingConfig>,
+    security: Option<FileSecurityConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileServerConfig {
+    host: Option<String>,
+    port: Option<u16>,
+    request_body_limit_bytes: Option<usize>,
+    shutdown_timeout_secs: Option<u64>,
+    readiness_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDatabaseConfig {
+    url: Option<String>,
+    max_connections: Option<u32>,
+    acquire_timeout_ms: Option<u64>,
+    run_migrations: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRedisConfig {
+    url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLoggingConfig {
+    level: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSecurityConfig {
+    master_key_file: Option<String>,
+}
+
+fn load_file_config(path: &Path) -> Result<FileConfig, ConfigError> {
+    let content = fs::read_to_string(path).map_err(|source| ConfigError::FileRead {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    match ext.as_deref() {
+        Some("toml") => toml::from_str(&content).map_err(|source| ConfigError::TomlParse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        }),
+        Some("yaml" | "yml") => {
+            serde_yaml_ng::from_str(&content).map_err(|source| ConfigError::YamlParse {
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            })
+        }
+        _ => Err(ConfigError::UnsupportedFormat(path.to_path_buf())),
+    }
+}
+
+fn env_non_empty(env_map: &HashMap<String, String>, key: &str) -> Option<String> {
+    env_map
+        .get(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_env(
+    file_cfg: &FileConfig,
+    env_map: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> Environment {
+    let raw = env_non_empty(env_map, "NEUROUTE_ENV").or_else(|| file_cfg.env.clone());
+    match raw {
+        Some(value) => match Environment::from_str(&value) {
+            Ok(env) => env,
+            Err(err) => {
+                errors.push(err);
+                Environment::Development
+            }
+        },
+        None => Environment::Development,
+    }
+}
+
+fn resolve_port(
+    file_cfg: &FileConfig,
+    env_map: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> u16 {
+    if let Some(raw) = env_non_empty(env_map, "NEUROUTE_PORT") {
+        match raw.parse::<u16>() {
+            Ok(0) => {
+                errors.push("NEUROUTE_PORT must be between 1 and 65535 (got 0)".to_owned());
+                DEFAULT_PORT
+            }
+            Ok(port) => port,
+            Err(_) => {
+                errors.push(format!(
+                    "invalid NEUROUTE_PORT '{raw}': expected an integer between 1 and 65535"
+                ));
+                DEFAULT_PORT
+            }
+        }
+    } else if let Some(port) = file_cfg.server.as_ref().and_then(|s| s.port) {
+        if port == 0 {
+            errors.push("server.port must be between 1 and 65535 (got 0)".to_owned());
+            DEFAULT_PORT
+        } else {
+            port
+        }
+    } else {
+        DEFAULT_PORT
+    }
+}
+
+fn resolve_log_level(
+    file_cfg: &FileConfig,
+    env_map: &HashMap<String, String>,
+    errors: &mut Vec<String>,
+) -> LogLevel {
+    let raw = env_non_empty(env_map, "NEUROUTE_LOG_LEVEL")
+        .or_else(|| file_cfg.logging.as_ref().and_then(|l| l.level.clone()));
+    match raw {
+        Some(value) => match LogLevel::from_str(&value) {
+            Ok(level) => level,
+            Err(err) => {
+                errors.push(err);
+                LogLevel::Info
+            }
+        },
+        None => LogLevel::Info,
+    }
+}
+
+fn resolve_u32(
+    env_map: &HashMap<String, String>,
+    env_key: &str,
+    file_val: Option<u32>,
+    default: u32,
+    errors: &mut Vec<String>,
+) -> u32 {
+    if let Some(raw) = env_non_empty(env_map, env_key) {
+        match raw.parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => {
+                errors.push(format!(
+                    "invalid {env_key} '{raw}': expected a positive integer"
+                ));
+                default
+            }
+        }
+    } else {
+        file_val.unwrap_or(default)
+    }
+}
+
+fn resolve_u64(
+    env_map: &HashMap<String, String>,
+    env_key: &str,
+    file_val: Option<u64>,
+    default: u64,
+    errors: &mut Vec<String>,
+) -> u64 {
+    if let Some(raw) = env_non_empty(env_map, env_key) {
+        match raw.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                errors.push(format!(
+                    "invalid {env_key} '{raw}': expected a positive integer"
+                ));
+                default
+            }
+        }
+    } else {
+        file_val.unwrap_or(default)
+    }
+}
+
+fn resolve_usize(
+    env_map: &HashMap<String, String>,
+    env_key: &str,
+    file_val: Option<usize>,
+    default: usize,
+    errors: &mut Vec<String>,
+) -> usize {
+    if let Some(raw) = env_non_empty(env_map, env_key) {
+        match raw.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                errors.push(format!(
+                    "invalid {env_key} '{raw}': expected a positive integer"
+                ));
+                default
+            }
+        }
+    } else {
+        file_val.unwrap_or(default)
+    }
+}
+
+fn resolve_bool(
+    env_map: &HashMap<String, String>,
+    env_key: &str,
+    file_val: Option<bool>,
+    default: bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    if let Some(raw) = env_non_empty(env_map, env_key) {
+        match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => {
+                errors.push(format!("invalid {env_key} '{raw}': expected true or false"));
+                default
+            }
+        }
+    } else {
+        file_val.unwrap_or(default)
+    }
+}
+
+fn validate_host(host: &str, errors: &mut Vec<String>) {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        errors.push("NEUROUTE_HOST must not be empty".to_owned());
+        return;
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return;
+    }
+    let valid_hostname = trimmed.len() <= 253
+        && trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !valid_hostname {
+        errors.push(format!(
+            "invalid NEUROUTE_HOST '{trimmed}': expected a valid IP address or hostname"
+        ));
+    }
+}
+
+fn validate_url_scheme(
+    raw: &str,
+    field_name: &str,
+    allowed_schemes: &[&str],
+    errors: &mut Vec<String>,
+) {
+    match Url::parse(raw) {
+        Ok(parsed) => {
+            if !allowed_schemes.contains(&parsed.scheme()) {
+                errors.push(format!(
+                    "invalid {field_name}: scheme '{}' is not allowed (expected one of {})",
+                    parsed.scheme(),
+                    allowed_schemes.join(", ")
+                ));
+            }
+            if parsed.host_str().is_none() {
+                errors.push(format!("invalid {field_name}: missing host component"));
+            }
+        }
+        Err(_) => {
+            // Never echo raw URL back in case it contains credentials.
+            errors.push(format!(
+                "invalid {field_name}: failed to parse as a valid URL"
+            ));
+        }
+    }
+}
+
+fn validate_master_key_file(path: &Path, errors: &mut Vec<String>) {
+    let metadata = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            errors.push(format!(
+                "NEUROUTE_MASTER_KEY_FILE '{}' is not accessible: {err}",
+                path.display()
+            ));
+            return;
+        }
+    };
+
+    if !metadata.is_file() {
+        errors.push(format!(
+            "NEUROUTE_MASTER_KEY_FILE '{}' must point to a regular file",
+            path.display()
+        ));
+        return;
+    }
+
+    let raw_bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            errors.push(format!(
+                "NEUROUTE_MASTER_KEY_FILE '{}' could not be read: {err}",
+                path.display()
+            ));
+            return;
+        }
+    };
+
+    if decode_master_key_length(&raw_bytes) < MIN_MASTER_KEY_BYTES {
+        errors.push(format!(
+            "NEUROUTE_MASTER_KEY_FILE '{}' must contain at least {MIN_MASTER_KEY_BYTES} bytes of key material (raw, hex, or base64)",
+            path.display()
+        ));
+    }
+}
+
+/// Computes the effective key byte length without exposing key material.
+fn decode_master_key_length(raw: &[u8]) -> usize {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if let Ok(decoded) = hex::decode(trimmed) {
+            return decoded.len();
+        }
+        if let Ok(decoded) = STANDARD
+            .decode(trimmed)
+            .or_else(|_| URL_SAFE.decode(trimmed))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        {
+            if decoded.len() >= MIN_MASTER_KEY_BYTES {
+                return decoded.len();
+            }
+        }
+        return trimmed.len();
+    }
+    raw.len()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn write_temp_key(content: &[u8]) -> NamedTempFile {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(content).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    fn base_valid_env(key_path: &Path) -> HashMap<String, String> {
+        HashMap::from([
+            ("NEUROUTE_ENV".to_owned(), "development".to_owned()),
+            ("NEUROUTE_HOST".to_owned(), "127.0.0.1".to_owned()),
+            ("NEUROUTE_PORT".to_owned(), "8080".to_owned()),
+            (
+                "DATABASE_URL".to_owned(),
+                "postgresql://user:super_secret_pw@127.0.0.1:5432/neuroute".to_owned(),
+            ),
+            ("NEUROUTE_LOG_LEVEL".to_owned(), "debug".to_owned()),
+            (
+                "NEUROUTE_MASTER_KEY_FILE".to_owned(),
+                key_path.display().to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn loads_valid_env_and_redacts_secrets_in_debug() {
+        let key_file = write_temp_key(&"a".repeat(64).into_bytes());
+        let env = base_valid_env(key_file.path());
+
+        let cfg = AppConfig::load_from_sources(None, &env).unwrap();
+        assert_eq!(cfg.env, Environment::Development);
+        assert_eq!(cfg.bind_address(), "127.0.0.1:8080");
+        assert_eq!(cfg.logging.level, LogLevel::Debug);
+        assert!(cfg.redis.url.is_none());
+
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains("super_secret_pw"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn loads_toml_and_allows_env_override() {
+        let key_file = write_temp_key(&[7u8; 32]);
+        let mut toml_file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            toml_file,
+            r#"
+env = "staging"
+
+[server]
+host = "0.0.0.0"
+port = 9000
+
+[database]
+url = "postgresql://neuroute:file_pw@127.0.0.1:5432/neuroute"
+max_connections = 25
+
+[logging]
+level = "warn"
+
+[security]
+master_key_file = "{}"
+"#,
+            key_file.path().display().to_string().replace('\\', "\\\\")
+        )
+        .unwrap();
+
+        let env = HashMap::from([("NEUROUTE_PORT".to_owned(), "8181".to_owned())]);
+        let cfg = AppConfig::load_from_sources(Some(toml_file.path()), &env).unwrap();
+
+        assert_eq!(cfg.env, Environment::Staging);
+        assert_eq!(cfg.server.host, "0.0.0.0");
+        assert_eq!(cfg.server.port, 8181);
+        assert_eq!(cfg.database.max_connections, 25);
+        assert_eq!(cfg.logging.level, LogLevel::Warn);
+    }
+
+    #[test]
+    fn loads_yaml_configuration() {
+        let key_file = write_temp_key(STANDARD.encode([42u8; 32]).as_bytes());
+        let mut yaml_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        writeln!(
+            yaml_file,
+            "env: production\nserver:\n  host: 127.0.0.1\n  port: 8443\ndatabase:\n  url: postgres://neuroute:pw@db.internal:5432/neuroute\nredis:\n  url: rediss://cache.internal:6379\nlogging:\n  level: info\nsecurity:\n  master_key_file: '{}'",
+            key_file.path().display()
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from_sources(Some(yaml_file.path()), &HashMap::new()).unwrap();
+        assert_eq!(cfg.env, Environment::Production);
+        assert_eq!(cfg.server.port, 8443);
+        assert!(cfg.redis.url.is_some());
+    }
+
+    #[test]
+    fn rejects_invalid_startup_configuration_fields() {
+        let short_key_file = write_temp_key(b"too-short");
+        let env = HashMap::from([
+            ("NEUROUTE_ENV".to_owned(), "invalid-env".to_owned()),
+            ("NEUROUTE_HOST".to_owned(), "bad host!!".to_owned()),
+            ("NEUROUTE_PORT".to_owned(), "0".to_owned()),
+            (
+                "DATABASE_URL".to_owned(),
+                "http://not-postgres.example.com".to_owned(),
+            ),
+            ("REDIS_URL".to_owned(), "mysql://wrong".to_owned()),
+            ("NEUROUTE_LOG_LEVEL".to_owned(), "verbose".to_owned()),
+            (
+                "NEUROUTE_MASTER_KEY_FILE".to_owned(),
+                short_key_file.path().display().to_string(),
+            ),
+        ]);
+
+        let err = AppConfig::load_from_sources(None, &env).unwrap_err();
+        match err {
+            ConfigError::Validation(issues) => {
+                assert!(issues.len() >= 7, "expected >= 7 issues, got {issues:?}");
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_missing_master_key_file() {
+        let env = HashMap::from([
+            (
+                "DATABASE_URL".to_owned(),
+                "postgresql://user:pw@127.0.0.1:5432/neuroute".to_owned(),
+            ),
+            (
+                "NEUROUTE_MASTER_KEY_FILE".to_owned(),
+                "nonexistent_master_key_12345.key".to_owned(),
+            ),
+        ]);
+
+        let err = AppConfig::load_from_sources(None, &env).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)));
+    }
+}

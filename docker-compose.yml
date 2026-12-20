@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-neuroute}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-neuroute_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-neuroute}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - neuroute_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-neuroute} -d ${POSTGRES_DB:-neuroute}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # Generates an ephemeral local development master key in a Docker volume so no secret file
+  # is ever committed to Git (NR-SRS-001 Section 15.2). Do NOT use this pattern in production.
+  init-dev-key:
+    image: alpine:3.21
+    volumes:
+      - neuroute_dev_secrets:/run/secrets
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        if [ ! -f /run/secrets/master-key ]; then
+          od -An -tx1 -N 32 /dev/urandom | tr -d ' \n' > /run/secrets/master-key
+          chown 10001:10001 /run/secrets/master-key
+          chmod 0400 /run/secrets/master-key
+        fi
+
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-dev-key:
+        condition: service_completed_successfully
+    environment:
+      NEUROUTE_ENV: ${NEUROUTE_ENV:-development}
+      NEUROUTE_HOST: 0.0.0.0
+      NEUROUTE_PORT: 8080
+      DATABASE_URL: postgresql://${POSTGRES_USER:-neuroute}:${POSTGRES_PASSWORD:-neuroute_dev_password}@postgres:5432/${POSTGRES_DB:-neuroute}
+      NEUROUTE_LOG_LEVEL: ${NEUROUTE_LOG_LEVEL:-info}
+      NEUROUTE_MASTER_KEY_FILE: /run/secrets/master-key
+    ports:
+      - "${NEUROUTE_PORT:-8080}:8080"
+    volumes:
+      - neuroute_dev_secrets:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  neuroute_pgdata:
+  neuroute_dev_secrets:
