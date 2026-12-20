@@ -1,0 +1,40 @@
+[package]
+name = "neuroute-providers"
+description = "Provider adapter abstraction, AEAD credential encryption, SSRF guard, and P0 provider adapters for NEUROUTE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+eventsource-stream.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+neuroute-core.workspace = true
+neuroute-observability.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

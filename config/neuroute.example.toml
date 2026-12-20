@@ -23,3 +23,18 @@ level = "info"
 [security]
 # Prefer supplying NEUROUTE_MASTER_KEY_FILE via environment variable or mounted container secret.
 master_key_file = ".local/dev-master.key"
+master_key_version = "v1"
+ssrf_allow_http = false
+ssrf_allow_private_networks = false
+ssrf_allowed_hosts = []
+# admin_bootstrap_token = "replace-with-strong-random-token" # Required in staging/production
+
+[failover]
+max_attempts = 2
+initial_backoff_ms = 200
+max_backoff_ms = 2000
+allow_unsafe_retry = false
+cb_failure_threshold = 5
+cb_open_secs = 30
+cb_half_open_max_probes = 1
+# provider_max_concurrency = 64

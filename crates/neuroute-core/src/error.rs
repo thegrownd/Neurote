@@ -87,17 +87,44 @@ pub enum CoreError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    #[error("context limit exceeded: {0}")]
+    ContextLimit(String),
+
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("not found: {0}")]
+    NotFound(String),
+
     #[error("model not found: {0}")]
     ModelNotFound(String),
 
-    #[error("service unavailable: {0}")]
-    ServiceUnavailable(String),
+    #[error("model unavailable: {0}")]
+    ModelUnavailable(String),
+
+    #[error("provider unavailable: {0}")]
+    ProviderUnavailable(String),
+
+    #[error("network error: {0}")]
+    NetworkError(String),
+
+    #[error("provider timeout: {0}")]
+    ProviderTimeout(String),
+
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+
+    #[error("routing failed: {0}")]
+    RoutingFailed(String),
+
+    #[error("upstream error: {0}")]
+    UpstreamError(String),
 
     #[error("internal error: {0}")]
     Internal(String),
@@ -107,12 +134,29 @@ impl CoreError {
     #[must_use]
     pub const fn error_code(&self) -> ErrorCode {
         match self {
-            Self::InvalidRequest(_) => ErrorCode::InvalidRequest,
+            Self::InvalidRequest(_) | Self::ContextLimit(_) | Self::Conflict(_) => {
+                ErrorCode::InvalidRequest
+            }
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
             Self::Forbidden(_) => ErrorCode::Forbidden,
-            Self::ModelNotFound(_) => ErrorCode::ModelNotFound,
-            Self::ServiceUnavailable(_) => ErrorCode::ProviderUnavailable,
+            Self::NotFound(_) | Self::ModelNotFound(_) => ErrorCode::ModelNotFound,
+            Self::ModelUnavailable(_) => ErrorCode::ModelUnavailable,
+            Self::ProviderUnavailable(_) | Self::NetworkError(_) => ErrorCode::ProviderUnavailable,
+            Self::ProviderTimeout(_) => ErrorCode::ProviderTimeout,
+            Self::RateLimited(_) => ErrorCode::RateLimited,
+            Self::RoutingFailed(_) => ErrorCode::RoutingFailed,
+            Self::UpstreamError(_) => ErrorCode::UpstreamError,
             Self::Internal(_) => ErrorCode::InternalError,
+        }
+    }
+
+    /// HTTP status code associated with this error.
+    #[must_use]
+    pub const fn http_status_code(&self) -> u16 {
+        match self {
+            Self::Conflict(_) => 409,
+            Self::NotFound(_) => 404,
+            _ => self.error_code().http_status_code(),
         }
     }
 
@@ -123,10 +167,19 @@ impl CoreError {
     pub fn to_error_envelope(&self, request_id: &RequestId) -> ErrorEnvelope {
         let message = match self {
             Self::InvalidRequest(msg)
+            | Self::ContextLimit(msg)
+            | Self::Conflict(msg)
             | Self::Unauthorized(msg)
             | Self::Forbidden(msg)
+            | Self::NotFound(msg)
             | Self::ModelNotFound(msg)
-            | Self::ServiceUnavailable(msg) => msg.clone(),
+            | Self::ModelUnavailable(msg)
+            | Self::ProviderUnavailable(msg)
+            | Self::NetworkError(msg)
+            | Self::ProviderTimeout(msg)
+            | Self::RateLimited(msg)
+            | Self::RoutingFailed(msg)
+            | Self::UpstreamError(msg) => msg.clone(),
             Self::Internal(_) => "An internal server error occurred.".to_owned(),
         };
 

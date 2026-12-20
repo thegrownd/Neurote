@@ -19,8 +19,22 @@ workspace = true
 axum.workspace = true
 dotenvy.workspace = true
 neuroute-config.workspace = true
+neuroute-core.workspace = true
+neuroute-failover.workspace = true
 neuroute-gateway.workspace = true
+neuroute-load-balancer.workspace = true
 neuroute-observability.workspace = true
+neuroute-providers.workspace = true
 neuroute-storage.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+http.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tower.workspace = true
+url.workspace = true
+uuid.workspace = true
+wiremock.workspace = true

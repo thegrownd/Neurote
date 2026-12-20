@@ -1,0 +1,23 @@
+[package]
+name = "neuroute-failover"
+description = "Failure classification, safe retry with exponential backoff, circuit breaker, and routed execution orchestrator for NEUROUTE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+futures-core.workspace = true
+neuroute-core.workspace = true
+neuroute-load-balancer.workspace = true
+neuroute-router.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

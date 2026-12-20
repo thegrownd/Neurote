@@ -1,0 +1,16 @@
+[package]
+name = "neuroute-load-balancer"
+description = "Traffic distribution, concurrency backpressure, and EWMA latency tracking for NEUROUTE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neuroute-core.workspace = true
+uuid.workspace = true

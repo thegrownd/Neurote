@@ -1,6 +1,6 @@
 [package]
 name = "neuroute-gateway"
-description = "HTTP API gateway, health/readiness endpoints, and middleware for NEUROUTE"
+description = "HTTP API gateway, public /v1 endpoints, admin endpoints, and middleware for NEUROUTE"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,15 +13,19 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+futures-util.workspace = true
 http.workspace = true
 neuroute-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 http-body-util.workspace = true
 tokio.workspace = true
 tower.workspace = true

@@ -20,7 +20,15 @@ const DEFAULT_READINESS_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
 const DEFAULT_DB_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_DB_RUN_MIGRATIONS: bool = true;
+const DEFAULT_MASTER_KEY_VERSION: &str = "v1";
 const MIN_MASTER_KEY_BYTES: usize = 32;
+const MIN_ADMIN_BOOTSTRAP_TOKEN_LEN: usize = 16;
+const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 2;
+const DEFAULT_RETRY_INITIAL_BACKOFF_MS: u64 = 200;
+const DEFAULT_RETRY_MAX_BACKOFF_MS: u64 = 2_000;
+const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 5;
+const DEFAULT_CB_OPEN_SECS: u64 = 30;
+const DEFAULT_CB_HALF_OPEN_MAX_PROBES: u32 = 1;
 
 /// Validated logging level (`NEUROUTE_LOG_LEVEL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -109,6 +117,7 @@ pub struct AppConfig {
     pub redis: RedisConfig,
     pub logging: LoggingConfig,
     pub security: SecurityConfig,
+    pub failover: FailoverConfig,
 }
 
 impl AppConfig {
@@ -265,7 +274,7 @@ impl AppConfig {
         // 5. Logging level
         let log_level = resolve_log_level(&file_cfg, env_map, &mut errors);
 
-        // 6. Master encryption key file (NEUROUTE_MASTER_KEY_FILE)
+        // 6. Security settings (Master key, SSRF policy, Admin bootstrap guard)
         let master_key_file_raw =
             env_non_empty(env_map, "NEUROUTE_MASTER_KEY_FILE").or_else(|| {
                 file_cfg
@@ -285,6 +294,209 @@ impl AppConfig {
                         .to_owned(),
                 );
                 PathBuf::new()
+            }
+        };
+
+        let master_key_version = env_non_empty(env_map, "NEUROUTE_MASTER_KEY_VERSION")
+            .or_else(|| {
+                file_cfg
+                    .security
+                    .as_ref()
+                    .and_then(|s| s.master_key_version.clone())
+            })
+            .unwrap_or_else(|| DEFAULT_MASTER_KEY_VERSION.to_owned());
+        if master_key_version.trim().is_empty() || master_key_version.len() > 50 {
+            errors
+                .push("NEUROUTE_MASTER_KEY_VERSION must be between 1 and 50 characters".to_owned());
+        }
+
+        let ssrf_allow_http = resolve_bool(
+            env_map,
+            "NEUROUTE_SSRF_ALLOW_HTTP",
+            file_cfg.security.as_ref().and_then(|s| s.ssrf_allow_http),
+            false,
+            &mut errors,
+        );
+        if env.is_production() && ssrf_allow_http {
+            errors.push(
+                "NEUROUTE_SSRF_ALLOW_HTTP=true is forbidden when NEUROUTE_ENV=production (NFR-SEC-001)"
+                    .to_owned(),
+            );
+        }
+
+        let ssrf_allow_private_networks = resolve_bool(
+            env_map,
+            "NEUROUTE_SSRF_ALLOW_PRIVATE_NETWORKS",
+            file_cfg
+                .security
+                .as_ref()
+                .and_then(|s| s.ssrf_allow_private_networks),
+            false,
+            &mut errors,
+        );
+
+        let ssrf_allowed_hosts = resolve_string_list(
+            env_map,
+            "NEUROUTE_SSRF_ALLOWED_HOSTS",
+            file_cfg
+                .security
+                .as_ref()
+                .and_then(|s| s.ssrf_allowed_hosts.clone()),
+        );
+
+        let admin_bootstrap_token = env_non_empty(env_map, "NEUROUTE_ADMIN_BOOTSTRAP_TOKEN")
+            .or_else(|| {
+                file_cfg
+                    .security
+                    .as_ref()
+                    .and_then(|s| s.admin_bootstrap_token.clone())
+            })
+            .map(SecretString::new);
+
+        if matches!(env, Environment::Staging | Environment::Production) {
+            match &admin_bootstrap_token {
+                Some(token) if token.expose_secret().len() >= MIN_ADMIN_BOOTSTRAP_TOKEN_LEN => {}
+                Some(_) => {
+                    errors.push(format!(
+                        "NEUROUTE_ADMIN_BOOTSTRAP_TOKEN must be at least {MIN_ADMIN_BOOTSTRAP_TOKEN_LEN} characters in {env}"
+                    ));
+                }
+                None => {
+                    errors.push(format!(
+                        "NEUROUTE_ADMIN_BOOTSTRAP_TOKEN is required when NEUROUTE_ENV={env} (NFR-SEC-007)"
+                    ));
+                }
+            }
+        } else if let Some(token) = &admin_bootstrap_token {
+            if token.expose_secret().len() < MIN_ADMIN_BOOTSTRAP_TOKEN_LEN {
+                errors.push(format!(
+                    "NEUROUTE_ADMIN_BOOTSTRAP_TOKEN must be at least {MIN_ADMIN_BOOTSTRAP_TOKEN_LEN} characters when configured"
+                ));
+            }
+        }
+
+        // 7. Failover, safe retry, circuit breaker, and concurrency limits
+        let retry_max_attempts = resolve_u32(
+            env_map,
+            "NEUROUTE_RETRY_MAX_ATTEMPTS",
+            file_cfg.failover.as_ref().and_then(|f| f.max_attempts),
+            DEFAULT_RETRY_MAX_ATTEMPTS,
+            &mut errors,
+        );
+        if !(1..=10).contains(&retry_max_attempts) {
+            errors.push("NEUROUTE_RETRY_MAX_ATTEMPTS must be between 1 and 10".to_owned());
+        }
+
+        let retry_initial_backoff_ms = resolve_u64(
+            env_map,
+            "NEUROUTE_RETRY_INITIAL_BACKOFF_MS",
+            file_cfg
+                .failover
+                .as_ref()
+                .and_then(|f| f.initial_backoff_ms),
+            DEFAULT_RETRY_INITIAL_BACKOFF_MS,
+            &mut errors,
+        );
+        if retry_initial_backoff_ms < 10 {
+            errors.push("NEUROUTE_RETRY_INITIAL_BACKOFF_MS must be at least 10".to_owned());
+        }
+
+        let retry_max_backoff_ms = resolve_u64(
+            env_map,
+            "NEUROUTE_RETRY_MAX_BACKOFF_MS",
+            file_cfg.failover.as_ref().and_then(|f| f.max_backoff_ms),
+            DEFAULT_RETRY_MAX_BACKOFF_MS,
+            &mut errors,
+        );
+        if retry_max_backoff_ms < retry_initial_backoff_ms {
+            errors.push(
+                "NEUROUTE_RETRY_MAX_BACKOFF_MS must be >= NEUROUTE_RETRY_INITIAL_BACKOFF_MS"
+                    .to_owned(),
+            );
+        }
+
+        let allow_unsafe_retry = resolve_bool(
+            env_map,
+            "NEUROUTE_ALLOW_UNSAFE_RETRY",
+            file_cfg
+                .failover
+                .as_ref()
+                .and_then(|f| f.allow_unsafe_retry),
+            false,
+            &mut errors,
+        );
+
+        let cb_failure_threshold = resolve_u32(
+            env_map,
+            "NEUROUTE_CB_FAILURE_THRESHOLD",
+            file_cfg
+                .failover
+                .as_ref()
+                .and_then(|f| f.cb_failure_threshold),
+            DEFAULT_CB_FAILURE_THRESHOLD,
+            &mut errors,
+        );
+        if cb_failure_threshold == 0 {
+            errors.push("NEUROUTE_CB_FAILURE_THRESHOLD must be at least 1".to_owned());
+        }
+
+        let cb_open_secs = resolve_u64(
+            env_map,
+            "NEUROUTE_CB_OPEN_SECS",
+            file_cfg.failover.as_ref().and_then(|f| f.cb_open_secs),
+            DEFAULT_CB_OPEN_SECS,
+            &mut errors,
+        );
+        if cb_open_secs == 0 {
+            errors.push("NEUROUTE_CB_OPEN_SECS must be at least 1".to_owned());
+        }
+
+        let cb_half_open_max_probes = resolve_u32(
+            env_map,
+            "NEUROUTE_CB_HALF_OPEN_MAX_PROBES",
+            file_cfg
+                .failover
+                .as_ref()
+                .and_then(|f| f.cb_half_open_max_probes),
+            DEFAULT_CB_HALF_OPEN_MAX_PROBES,
+            &mut errors,
+        );
+        if cb_half_open_max_probes == 0 {
+            errors.push("NEUROUTE_CB_HALF_OPEN_MAX_PROBES must be at least 1".to_owned());
+        }
+
+        let provider_max_concurrency = match env_non_empty(
+            env_map,
+            "NEUROUTE_PROVIDER_MAX_CONCURRENCY",
+        ) {
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(0) => {
+                    errors.push(
+                        "NEUROUTE_PROVIDER_MAX_CONCURRENCY must be at least 1 when configured"
+                            .to_owned(),
+                    );
+                    None
+                }
+                Ok(v) => Some(v),
+                Err(_) => {
+                    errors.push(format!(
+                        "invalid NEUROUTE_PROVIDER_MAX_CONCURRENCY '{raw}': expected a positive integer"
+                    ));
+                    None
+                }
+            },
+            None => {
+                let file_val = file_cfg
+                    .failover
+                    .as_ref()
+                    .and_then(|f| f.provider_max_concurrency);
+                if file_val == Some(0) {
+                    errors.push(
+                        "failover.provider_max_concurrency must be at least 1 when configured"
+                            .to_owned(),
+                    );
+                }
+                file_val
             }
         };
 
@@ -309,7 +521,24 @@ impl AppConfig {
             },
             redis: RedisConfig { url: redis_url },
             logging: LoggingConfig { level: log_level },
-            security: SecurityConfig { master_key_file },
+            security: SecurityConfig {
+                master_key_file,
+                master_key_version,
+                ssrf_allow_http,
+                ssrf_allow_private_networks,
+                ssrf_allowed_hosts,
+                admin_bootstrap_token,
+            },
+            failover: FailoverConfig {
+                max_attempts: retry_max_attempts,
+                initial_backoff_ms: retry_initial_backoff_ms,
+                max_backoff_ms: retry_max_backoff_ms,
+                allow_unsafe_retry,
+                cb_failure_threshold,
+                cb_open_secs,
+                cb_half_open_max_probes,
+                provider_max_concurrency,
+            },
         })
     }
 
@@ -349,6 +578,23 @@ pub struct LoggingConfig {
 #[derive(Debug, Clone)]
 pub struct SecurityConfig {
     pub master_key_file: PathBuf,
+    pub master_key_version: String,
+    pub ssrf_allow_http: bool,
+    pub ssrf_allow_private_networks: bool,
+    pub ssrf_allowed_hosts: Vec<String>,
+    pub admin_bootstrap_token: Option<SecretString>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FailoverConfig {
+    pub max_attempts: u32,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub allow_unsafe_retry: bool,
+    pub cb_failure_threshold: u32,
+    pub cb_open_secs: u64,
+    pub cb_half_open_max_probes: u32,
+    pub provider_max_concurrency: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -360,6 +606,7 @@ struct FileConfig {
     redis: Option<FileRedisConfig>,
     logging: Option<FileLoggingConfig>,
     security: Option<FileSecurityConfig>,
+    failover: Option<FileFailoverConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -397,6 +644,24 @@ struct FileLoggingConfig {
 #[serde(deny_unknown_fields)]
 struct FileSecurityConfig {
     master_key_file: Option<String>,
+    master_key_version: Option<String>,
+    ssrf_allow_http: Option<bool>,
+    ssrf_allow_private_networks: Option<bool>,
+    ssrf_allowed_hosts: Option<Vec<String>>,
+    admin_bootstrap_token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileFailoverConfig {
+    max_attempts: Option<u32>,
+    initial_backoff_ms: Option<u64>,
+    max_backoff_ms: Option<u64>,
+    allow_unsafe_retry: Option<bool>,
+    cb_failure_threshold: Option<u32>,
+    cb_open_secs: Option<u64>,
+    cb_half_open_max_probes: Option<u32>,
+    provider_max_concurrency: Option<usize>,
 }
 
 fn load_file_config(path: &Path) -> Result<FileConfig, ConfigError> {
@@ -587,6 +852,26 @@ fn resolve_bool(
     }
 }
 
+fn resolve_string_list(
+    env_map: &HashMap<String, String>,
+    env_key: &str,
+    file_val: Option<Vec<String>>,
+) -> Vec<String> {
+    if let Some(raw) = env_non_empty(env_map, env_key) {
+        raw.split(',')
+            .map(|item| item.trim().to_ascii_lowercase())
+            .filter(|item| !item.is_empty())
+            .collect()
+    } else {
+        file_val
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| item.trim().to_ascii_lowercase())
+            .filter(|item| !item.is_empty())
+            .collect()
+    }
+}
+
 fn validate_host(host: &str, errors: &mut Vec<String>) {
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -681,27 +966,63 @@ fn validate_master_key_file(path: &Path, errors: &mut Vec<String>) {
 }
 
 /// Computes the effective key byte length without exposing key material.
+/// Supports both single-key files (raw binary, hex, base64) and multi-version keyring files (`v2:<key>` per line).
 fn decode_master_key_length(raw: &[u8]) -> usize {
-    if let Ok(text) = std::str::from_utf8(raw) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return 0;
-        }
-        if let Ok(decoded) = hex::decode(trimmed) {
-            return decoded.len();
-        }
-        if let Ok(decoded) = STANDARD
-            .decode(trimmed)
-            .or_else(|_| URL_SAFE.decode(trimmed))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
-        {
-            if decoded.len() >= MIN_MASTER_KEY_BYTES {
-                return decoded.len();
+    let is_text_key = raw
+        .iter()
+        .all(|&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'));
+
+    if is_text_key {
+        if let Ok(text) = std::str::from_utf8(raw) {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            if lines.is_empty() {
+                return 0;
             }
+            // Multi-version keyring format: `version:encoded_key` on each line.
+            if lines.iter().all(|line| line.contains(':')) {
+                return lines
+                    .iter()
+                    .map(|line| {
+                        line.split_once(':').map_or(0, |(ver, val)| {
+                            if ver.trim().is_empty() {
+                                0
+                            } else {
+                                decode_single_text_key_len(val.trim())
+                            }
+                        })
+                    })
+                    .min()
+                    .unwrap_or(0);
+            }
+            return decode_single_text_key_len(text.trim());
         }
-        return trimmed.len();
     }
     raw.len()
+}
+
+fn decode_single_text_key_len(trimmed: &str) -> usize {
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Ok(decoded) = hex::decode(trimmed) {
+        if decoded.len() >= MIN_MASTER_KEY_BYTES {
+            return decoded.len();
+        }
+    }
+    if let Ok(decoded) = STANDARD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+    {
+        if decoded.len() >= MIN_MASTER_KEY_BYTES {
+            return decoded.len();
+        }
+    }
+    trimmed.len()
 }
 
 #[cfg(test)]
@@ -773,6 +1094,7 @@ level = "warn"
 
 [security]
 master_key_file = "{}"
+admin_bootstrap_token = "staging-bootstrap-token-0123456789"
 "#,
             key_file.path().display().to_string().replace('\\', "\\\\")
         )
@@ -786,6 +1108,7 @@ master_key_file = "{}"
         assert_eq!(cfg.server.port, 8181);
         assert_eq!(cfg.database.max_connections, 25);
         assert_eq!(cfg.logging.level, LogLevel::Warn);
+        assert!(cfg.security.admin_bootstrap_token.is_some());
     }
 
     #[test]
@@ -794,7 +1117,7 @@ master_key_file = "{}"
         let mut yaml_file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
         writeln!(
             yaml_file,
-            "env: production\nserver:\n  host: 127.0.0.1\n  port: 8443\ndatabase:\n  url: postgres://neuroute:pw@db.internal:5432/neuroute\nredis:\n  url: rediss://cache.internal:6379\nlogging:\n  level: info\nsecurity:\n  master_key_file: '{}'",
+            "env: production\nserver:\n  host: 127.0.0.1\n  port: 8443\ndatabase:\n  url: postgres://neuroute:pw@db.internal:5432/neuroute\nredis:\n  url: rediss://cache.internal:6379\nlogging:\n  level: info\nsecurity:\n  master_key_file: '{}'\n  admin_bootstrap_token: 'prod-bootstrap-token-0123456789'",
             key_file.path().display()
         )
         .unwrap();
@@ -803,6 +1126,29 @@ master_key_file = "{}"
         assert_eq!(cfg.env, Environment::Production);
         assert_eq!(cfg.server.port, 8443);
         assert!(cfg.redis.url.is_some());
+        assert!(!cfg.security.ssrf_allow_http);
+        assert!(!cfg.security.ssrf_allow_private_networks);
+    }
+
+    #[test]
+    fn production_rejects_insecure_ssrf_http_and_missing_admin_token() {
+        let key_file = write_temp_key(&"a".repeat(64).into_bytes());
+        let mut env = base_valid_env(key_file.path());
+        env.insert("NEUROUTE_ENV".to_owned(), "production".to_owned());
+        env.insert("NEUROUTE_SSRF_ALLOW_HTTP".to_owned(), "true".to_owned());
+
+        let err = AppConfig::load_from_sources(None, &env).unwrap_err();
+        match err {
+            ConfigError::Validation(issues) => {
+                assert!(issues
+                    .iter()
+                    .any(|m| m.contains("NEUROUTE_SSRF_ALLOW_HTTP")));
+                assert!(issues
+                    .iter()
+                    .any(|m| m.contains("NEUROUTE_ADMIN_BOOTSTRAP_TOKEN")));
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
     }
 
     #[test]

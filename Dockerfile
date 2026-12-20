@@ -12,7 +12,15 @@ COPY crates ./crates
 COPY migrations ./migrations
 
 # Build release binary (pure Rustls via ring; no native OpenSSL required)
-RUN cargo build --release --bin neuroute-server
+# Disable HTTP/2 multiplexing for reliable crates.io downloads across NAT/WSL2 networks
+# and use BuildKit cache mounts for faster incremental rebuilds.
+ARG CARGO_NET_OFFLINE=false
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/usr/src/neuroute/target \
+    CARGO_NET_OFFLINE=${CARGO_NET_OFFLINE} CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10 \
+    cargo build --release --locked --bin neuroute-server \
+    && cp /usr/src/neuroute/target/release/neuroute-server /usr/local/bin/neuroute-server
 
 FROM debian:bookworm-slim AS runtime
 
@@ -22,7 +30,7 @@ RUN apt-get update \
     && groupadd --gid 10001 neuroute \
     && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin neuroute
 
-COPY --from=builder /usr/src/neuroute/target/release/neuroute-server /usr/local/bin/neuroute-server
+COPY --from=builder /usr/local/bin/neuroute-server /usr/local/bin/neuroute-server
 
 USER 10001:10001
 

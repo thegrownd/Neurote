@@ -3,9 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use neuroute_config::AppConfig;
+use neuroute_core::failover::{CircuitBreakerConfig, RetryPolicy};
+use neuroute_failover::{CircuitBreakerRegistry, RoutedExecutionService};
 use neuroute_gateway::{build_router, GatewayState};
+use neuroute_load_balancer::{LatencyTracker, LoadBalancer};
 use neuroute_observability::redaction::redact_url_credentials;
 use neuroute_observability::{init_tracing, TracingConfig};
+use neuroute_providers::{MasterKeyRing, ProviderRegistry, ProviderRuntimeService, SsrfPolicy};
 use neuroute_storage::{DatabasePool, PoolConfig};
 use tokio::net::TcpListener;
 
@@ -32,6 +36,20 @@ async fn run() -> Result<(), String> {
     })
     .map_err(|err| err.to_string())?;
 
+    let key_ring = Arc::new(
+        MasterKeyRing::load_from_file(
+            &config.security.master_key_file,
+            &config.security.master_key_version,
+        )
+        .map_err(|err| format!("failed to load master encryption key ring: {err}"))?,
+    );
+
+    let ssrf_policy = SsrfPolicy::new(
+        config.security.ssrf_allow_http,
+        config.security.ssrf_allow_private_networks,
+        config.security.ssrf_allowed_hosts.clone(),
+    );
+
     let bind_addr = config.bind_address();
     let redacted_db_url = redact_url_credentials(config.database.url.expose_secret());
     let redacted_redis_url = config
@@ -47,6 +65,12 @@ async fn run() -> Result<(), String> {
         database_url = %redacted_db_url,
         redis_url = ?redacted_redis_url,
         master_key_file = %config.security.master_key_file.display(),
+        master_key_version = %key_ring.active_version(),
+        ssrf_allow_http = config.security.ssrf_allow_http,
+        ssrf_allow_private_networks = config.security.ssrf_allow_private_networks,
+        admin_bootstrap_guard = config.security.admin_bootstrap_token.is_some(),
+        retry_max_attempts = config.failover.max_attempts,
+        cb_failure_threshold = config.failover.cb_failure_threshold,
         "starting NEUROUTE server"
     );
 
@@ -56,12 +80,14 @@ async fn run() -> Result<(), String> {
         readiness_timeout: Duration::from_millis(config.server.readiness_timeout_ms),
     };
 
-    let db_pool = DatabasePool::connect(config.database.url.expose_secret(), &pool_config)
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, "failed to connect to PostgreSQL");
-            format!("database connection failed: {err}")
-        })?;
+    let db_pool = Arc::new(
+        DatabasePool::connect(config.database.url.expose_secret(), &pool_config)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed to connect to PostgreSQL");
+                format!("database connection failed: {err}")
+            })?,
+    );
 
     tracing::info!("connected to PostgreSQL");
 
@@ -74,9 +100,49 @@ async fn run() -> Result<(), String> {
         tracing::info!("database migrations completed");
     }
 
+    let provider_service = Arc::new(ProviderRuntimeService::new(
+        db_pool.clone(),
+        db_pool.clone(),
+        key_ring,
+        ssrf_policy,
+        Arc::new(ProviderRegistry::default_p0()),
+    ));
+
+    let load_balancer = Arc::new(LoadBalancer::new(config.failover.provider_max_concurrency));
+    let latency_tracker = Arc::new(LatencyTracker::new());
+    let circuit_breaker = Arc::new(CircuitBreakerRegistry::with_system_clock(
+        CircuitBreakerConfig {
+            failure_threshold: config.failover.cb_failure_threshold,
+            open_duration_secs: config.failover.cb_open_secs,
+            half_open_max_probes: config.failover.cb_half_open_max_probes,
+            success_threshold: 1,
+        },
+    ));
+    let retry_policy = RetryPolicy {
+        max_attempts: config.failover.max_attempts,
+        initial_backoff_ms: config.failover.initial_backoff_ms,
+        max_backoff_ms: config.failover.max_backoff_ms,
+        allow_unsafe_retry: config.failover.allow_unsafe_retry,
+    };
+
+    let routed_service = Arc::new(RoutedExecutionService::new(
+        provider_service.clone(),
+        db_pool.clone(),
+        db_pool.clone(),
+        load_balancer,
+        latency_tracker,
+        circuit_breaker,
+        retry_policy,
+    ));
+
     let state = GatewayState {
         service_version: env!("CARGO_PKG_VERSION").to_owned(),
-        readiness: Arc::new(db_pool.clone()),
+        readiness: db_pool.clone(),
+        providers: provider_service.clone(),
+        models: provider_service,
+        routing_policies: routed_service.clone(),
+        chat: routed_service,
+        admin_bootstrap_token: config.security.admin_bootstrap_token.clone(),
     };
 
     let router = build_router(state, config.server.request_body_limit_bytes);

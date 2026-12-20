@@ -1,0 +1,22 @@
+[package]
+name = "neuroute-router"
+description = "Deterministic candidate filtering, 8 routing strategies, and routing decision trace engine for NEUROUTE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+neuroute-core.workspace = true
+neuroute-load-balancer.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rust_decimal.workspace = true

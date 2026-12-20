@@ -1,12 +1,21 @@
+pub mod chat;
 pub mod error;
+pub mod failover;
 pub mod health;
+pub mod model;
+pub mod provider;
+pub mod routing;
+pub mod services;
 pub mod types;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::chat::{ChatCompletionRequest, ChatMessage, MessageContent, MessageRole};
     use super::error::{CoreError, ErrorCode, ErrorEnvelope};
     use super::health::{DependencyCheck, DependencyState, ReadinessReport};
+    use super::model::ModelCapabilities;
+    use super::provider::{AuthType, ProviderType};
     use super::types::{CapabilityState, Environment, RequestId, SecretString};
     use std::str::FromStr;
 
@@ -15,6 +24,51 @@ mod tests {
         assert!(CapabilityState::Supported.is_supported());
         assert!(!CapabilityState::Unsupported.is_supported());
         assert!(!CapabilityState::Unknown.is_supported());
+
+        let defaults = ModelCapabilities::default();
+        assert!(!defaults.streaming.is_supported());
+        assert!(!defaults.tool_calling.is_supported());
+        assert!(!defaults.structured_output.is_supported());
+    }
+
+    #[test]
+    fn chat_request_rejects_unknown_streaming_capability() {
+        let req = ChatCompletionRequest {
+            model: "gpt-4o-mini".to_owned(),
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: Some(MessageContent::Text("hello".to_owned())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            temperature: Some(0.7),
+            top_p: None,
+            max_tokens: Some(128),
+            max_completion_tokens: None,
+            stream: true,
+            stop: None,
+            tools: None,
+            tool_choice: None,
+            response_format: None,
+            user: None,
+        };
+
+        assert!(req.validate().is_ok());
+
+        let caps_unknown = ModelCapabilities::default();
+        let err = req
+            .verify_capabilities("gpt-4o-mini", &caps_unknown)
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+
+        let caps_supported = ModelCapabilities {
+            streaming: CapabilityState::Supported,
+            ..ModelCapabilities::default()
+        };
+        assert!(req
+            .verify_capabilities("gpt-4o-mini", &caps_supported)
+            .is_ok());
     }
 
     #[test]
@@ -83,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_parsing() {
+    fn environment_and_provider_type_parsing() {
         assert_eq!(
             Environment::from_str("development").unwrap(),
             Environment::Development
@@ -93,6 +147,27 @@ mod tests {
             Environment::Production
         );
         assert!(Environment::from_str("prod").is_err());
+
+        assert_eq!(
+            ProviderType::from_str("openai").unwrap(),
+            ProviderType::Openai
+        );
+        assert_eq!(
+            ProviderType::from_str("anthropic").unwrap(),
+            ProviderType::Anthropic
+        );
+        assert_eq!(
+            ProviderType::from_str("gemini").unwrap(),
+            ProviderType::Gemini
+        );
+        assert_eq!(
+            ProviderType::from_str("openai_compatible").unwrap(),
+            ProviderType::OpenaiCompatible
+        );
+        assert_eq!(
+            ProviderType::Gemini.default_auth_type(),
+            AuthType::ApiKeyHeader
+        );
     }
 
     #[test]
