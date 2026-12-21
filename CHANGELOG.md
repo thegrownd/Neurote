@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.3] - 2026-12-21 — Desktop Upgrade Safety, Orphan PostgreSQL Auto-Cleanup & NSIS Hooks
+
+### Fixed
+- **Automatic Orphaned `postgres.exe` Cleanup (`apps/desktop/src-tauri/src/postgres.rs`)**: Eliminated `Access is denied (os error 5)` errors during in-place desktop upgrades or abrupt crashes. Before healing an incomplete `pg-runtime` folder or starting PostgreSQL, NEUROUTE now runs `pg_ctl stop -m fast` and cleanly terminates **only** orphaned `postgres.exe` processes whose executable path resides strictly inside `%LOCALAPPDATA%\io.neuroute.desktop\pg-runtime\` (never touching external, system, or Docker PostgreSQL instances), removes stale `postmaster.pid` files, clears read-only flags, and retries directory cleanup (`8 × 250 ms`).
+- **NSIS Upgrade & Uninstall Lifecycle Hooks (`apps/desktop/src-tauri/nsis/hooks.nsh`, `tauri.conf.json`)**: Added `NSIS_HOOK_PREINSTALL` and `NSIS_HOOK_PREUNINSTALL` hooks so Windows upgrades and uninstalls stop NEUROUTE's embedded local PostgreSQL cleanly before modifying files.
+- **Graceful `RunEvent::Exit` Shutdown (`apps/desktop/src-tauri/src/lib.rs`)**: Switched the Tauri runtime to `builder.build(...).run(...)` so OS/installer termination triggers `engine.shutdown()` cleanly, not only the System Tray *Quit* button.
+
+---
+
 ## [1.2.2] - 2026-12-21 — Gemini Active Presets, Honest Upstream Errors & Interactive Model Picker
 
 ### Fixed & Improved

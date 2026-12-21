@@ -464,7 +464,21 @@ pub fn run() {
             }
         });
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("NEUROUTE Desktop failed to start: {err}");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if let tauri::RunEvent::Exit = event {
+                    let state = app_handle.state::<ManagedEngineState>();
+                    let maybe_engine =
+                        tauri::async_runtime::block_on(async { state.handle.lock().await.take() });
+                    if let Some(engine) = maybe_engine {
+                        tauri::async_runtime::block_on(engine.shutdown());
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("NEUROUTE Desktop failed to start: {err}");
+        }
     }
 }
