@@ -842,15 +842,18 @@ paths:
       tags: [Dashboard Authentication]
       summary: Check whether initial first-run System Administrator setup is required
       responses:
-        "200": { description: Setup status (`setup_required` boolean) }
+        "200":
+          description: "Setup status (`setup_required` boolean)"
 
   /api/auth/setup:
     post:
       tags: [Dashboard Authentication]
       summary: Atomically create the first System Administrator when zero users exist (locks permanently after completion)
       responses:
-        "201": { description: Initial administrator created and signed in with HttpOnly session cookie + CSRF token }
-        "409": { description: Initial setup has already been completed }
+        "201":
+          description: "Initial administrator created and signed in with HttpOnly session cookie + CSRF token"
+        "409":
+          description: "Initial setup has already been completed"
 
   /api/admin/providers/{id}/discover-models:
     post:
@@ -863,7 +866,8 @@ paths:
           required: true
           schema: { type: string, format: uuid }
       responses:
-        "200": { description: Discovered upstream models annotated with `already_registered` }
+        "200":
+          description: "Discovered upstream models annotated with `already_registered`"
 
   /api/admin/models/batch:
     post:
@@ -871,7 +875,8 @@ paths:
       summary: Batch-register up to 100 models in a single idempotent request
       security: [{ AdminBearer: [] }, { SessionCookie: [] }]
       responses:
-        "200": { description: Batch registration summary (`created`, `skipped`, `failed`) }
+        "200":
+          description: "Batch registration summary (`created`, `skipped`, `failed`)"
 
   /api/admin/playground/chat:
     post:
@@ -879,7 +884,8 @@ paths:
       summary: Execute a live non-streaming or SSE streaming test prompt through the production routing pipeline (zero prompt persistence)
       security: [{ AdminBearer: [] }, { SessionCookie: [] }]
       responses:
-        "200": { description: OpenAI-compatible JSON completion or `text/event-stream` SSE response }
+        "200":
+          description: "OpenAI-compatible JSON completion or `text/event-stream` SSE response"
 
   /api/admin/settings:
     get:
@@ -887,13 +893,15 @@ paths:
       summary: Read live hot-reloadable soft-coded gateway runtime settings
       security: [{ AdminBearer: [] }, { SessionCookie: [] }]
       responses:
-        "200": { description: Current live `RuntimeSettings` }
+        "200":
+          description: "Current live `RuntimeSettings`"
     patch:
       tags: [Admin API]
       summary: Persist and immediately hot-reload non-secret gateway runtime settings (System Administrator only)
       security: [{ AdminBearer: [] }, { SessionCookie: [] }]
       responses:
-        "200": { description: Updated and active `RuntimeSettings` }
+        "200":
+          description: "Updated and active `RuntimeSettings`"
 
   /api/admin/config/export:
     get:
@@ -901,7 +909,8 @@ paths:
       summary: Export a portable, strictly secret-free JSON configuration bundle (providers metadata without keys, models, policies, runtime settings)
       security: [{ AdminBearer: [] }, { SessionCookie: [] }]
       responses:
-        "200": { description: Secret-free `ConfigBundle` (`neuroute.config.v1`) }
+        "200":
+          description: "Secret-free `ConfigBundle` (`neuroute.config.v1`)"
 
   /api/admin/config/import:
     post:
@@ -909,4 +918,5 @@ paths:
       summary: Validate (`dry_run`) or import a portable secret-free `ConfigBundle`
       security: [{ AdminBearer: [] }, { SessionCookie: [] }]
       responses:
-        "200": { description: `ImportConfigReport` with counts and warnings }
+        "200":
+          description: "`ImportConfigReport` with counts and warnings"

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use http::{Request, StatusCode};
@@ -17,10 +18,19 @@ use neuroute_server::settings::LiveSettingsService;
 use neuroute_storage::{DatabasePool, PoolConfig};
 use neuroute_usage::UsageService;
 use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
 use tempfile::tempdir;
 use tower::ServiceExt;
+use url::Url;
+use uuid::Uuid;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn replace_database_in_url(base_url: &str, db_name: &str) -> String {
+    let mut parsed = Url::parse(base_url).expect("valid DATABASE_URL");
+    parsed.set_path(&format!("/{db_name}"));
+    parsed.into()
+}
 
 async fn response_json(response: axum::response::Response) -> Value {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -45,30 +55,41 @@ fn extract_cookie_pair(resp: &axum::response::Response) -> String {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn v1_1_softcode_first_run_discovery_playground_hot_reload_export_import_and_spa() {
-    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
-        assert!(
-            std::env::var("NEUROUTE_REQUIRE_DB_TESTS").is_err(),
-            "NEUROUTE_REQUIRE_DB_TESTS is set but TEST_DATABASE_URL is missing"
-        );
-        eprintln!("skipping v1.1 soft-code E2E test: TEST_DATABASE_URL not set");
-        return;
-    };
+    let base_url =
+        match std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL")) {
+            Ok(url) if !url.trim().is_empty() => url,
+            _ => {
+                assert!(
+                std::env::var("NEUROUTE_REQUIRE_DB_TESTS").as_deref() != Ok("1"),
+                "NEUROUTE_REQUIRE_DB_TESTS=1 is set but DATABASE_URL / TEST_DATABASE_URL is missing"
+            );
+                eprintln!("skipping v1.1 soft-code E2E test: DATABASE_URL not set");
+                return;
+            }
+        };
 
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&base_url)
+        .await
+        .expect("connect to admin PostgreSQL");
+
+    let temp_db = format!("neuroute_softcode_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!(r#"CREATE DATABASE "{temp_db}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create isolated temp database");
+
+    let temp_url = replace_database_in_url(&base_url, &temp_db);
     let db = Arc::new(
-        DatabasePool::connect(&database_url, &PoolConfig::default())
+        DatabasePool::connect(&temp_url, &PoolConfig::default())
             .await
             .expect("connect to test PostgreSQL"),
     );
     db.run_migrations().await.expect("run migrations");
-
-    // Clean state for deterministic first-run setup & v1.1 flow
-    sqlx::query(
-        "TRUNCATE TABLE gateway_settings, audit_logs, usage_records, request_records, failover_events, request_routing_decisions, provider_health_events, routing_policy_rules, routing_policies, api_keys, model_pricing, models, provider_credentials, providers, sessions, organization_members, users CASCADE",
-    )
-    .execute(db.inner())
-    .await
-    .expect("truncate test tables");
 
     // Temp SPA dist directory to verify Single-Port App Mode
     let spa_dir = tempdir().unwrap();
@@ -678,4 +699,15 @@ async fn v1_1_softcode_first_run_discovery_playground_hot_reload_export_import_a
     let import_json = response_json(live_import).await;
     assert_eq!(import_json["dry_run"], false);
     assert_eq!(import_json["policies_created"], 1);
+
+    db.close().await;
+    let _ = sqlx::query(&format!(
+        r#"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{temp_db}' AND pid <> pg_backend_pid()"#
+    ))
+    .execute(&admin_pool)
+    .await;
+    let _ = sqlx::query(&format!(r#"DROP DATABASE IF EXISTS "{temp_db}""#))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
 }

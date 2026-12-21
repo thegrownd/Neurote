@@ -112,9 +112,14 @@ jobs:
           path: release-bundle
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS.txt
-        working-directory: release-bundle
-        run: sha256sum * > SHA256SUMS.txt
+      - name: Flatten release artifacts & generate combined SHA256SUMS.txt
+        run: |
+          mkdir -p release-flat
+          find release-bundle -type f ! -name 'SHA256SUMS.txt' -exec mv -f -t release-flat {} +
+          cd release-flat
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -122,4 +127,4 @@ jobs:
           name: "NEUROUTE ${{ github.ref_name }}"
           body_path: docs/release/RELEASE_NOTES_${{ github.ref_name }}.md
           generate_release_notes: true
-          files: release-bundle/*
+          files: release-flat/*
