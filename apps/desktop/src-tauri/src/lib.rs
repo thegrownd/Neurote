@@ -1,5 +1,7 @@
 pub mod config;
+pub mod desktop_agent;
 pub mod desktop_api;
+pub mod desktop_chats;
 pub mod postgres;
 pub mod runtime;
 

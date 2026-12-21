@@ -160,6 +160,26 @@ export function toFriendlyError(err: unknown): FriendlyError {
           technicalCode: err.code,
           requestId: err.requestId,
         };
+      case "MAX_STEPS_EXCEEDED":
+        return {
+          title: "Batas Langkah Agen Tercapai",
+          message:
+            rawDetail ||
+            "Agen lokal mencapai batas langkah maksimum untuk satu permintaan.",
+          suggestion:
+            "Perjelas perintah Anda menjadi langkah lebih kecil lalu coba kirim lagi.",
+          technicalCode: err.code,
+          requestId: err.requestId,
+        };
+      case "AGENT_ERROR":
+        return {
+          title: "Kendala Agen Lokal",
+          message: rawDetail || "Gagal menjalankan aksi pada mesin lokal.",
+          suggestion:
+            "Pastikan folder kerja valid dan penyedia AI aktif lalu coba lagi.",
+          technicalCode: err.code,
+          requestId: err.requestId,
+        };
       default:
         return {
           title: "Terjadi Kendala",

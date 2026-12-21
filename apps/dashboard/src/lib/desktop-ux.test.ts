@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ApiRequestError } from "./api";
+import { makeThreadTitle, MAX_CHAT_THREADS, normalizeThreads } from "./chat-storage";
+import {
+  DesktopAgentStatusSchema,
+  LocalChatHistoryStoreSchema,
+} from "./desktop-api";
 import { toFriendlyError } from "./friendly-errors";
 import { MODEL_PRESET_CATALOG } from "./presets";
 
@@ -90,5 +95,67 @@ describe("v1.2.2 Friendly Indonesian Error Mapper & Active Presets", () => {
   it("handles local network fetch failures warmly", () => {
     const netErr = toFriendlyError(new TypeError("Failed to fetch"));
     expect(netErr.title).toContain("Tidak Terjangkau");
+  });
+
+  it("normalizes persistent multi-thread chat history and validates v1.3.0 desktop schemas", () => {
+    expect(makeThreadTitle("   ")).toBe("Percakapan Baru");
+    expect(
+      makeThreadTitle("Cek spek laptop saya dan jalankan terminal untuk folder ini"),
+    ).toMatch(/\.\.\.$/);
+
+    const many = Array.from({ length: 65 }, (_, i) => ({
+      id: `chat-${i}`,
+      title: "",
+      turns: [
+        { id: `u-${i}`, role: "user", content: `Pesan ke-${i}` },
+        {
+          id: `a-${i}`,
+          role: "assistant",
+          content: "Siap!",
+          usedUniversalProtocol: true,
+        },
+        { bad: true },
+      ],
+    }));
+    const normalized = normalizeThreads([...many, null, { invalid: true }]);
+    expect(normalized).toHaveLength(MAX_CHAT_THREADS);
+    expect(normalized[0].title).toBe("Pesan ke-0");
+    expect(normalized[0].turns).toHaveLength(2);
+    expect(normalized[0].turns[1].usedUniversalProtocol).toBe(true);
+
+    const status = DesktopAgentStatusSchema.parse({
+      available: true,
+      workspace_root: "C:\\Users\\Demo\\Documents",
+      approval_mode: "auto-read-only",
+      os: "windows",
+      shell: "PowerShell",
+      shortcuts: [{ label: "Documents", path: "C:\\Users\\Demo\\Documents" }],
+      skills: [
+        {
+          name: "run_command",
+          label: "Terminal",
+          description: "Jalankan perintah terminal",
+          requires_approval_by_default: true,
+        },
+      ],
+    });
+    expect(status.skills[0].name).toBe("run_command");
+
+    const store = LocalChatHistoryStoreSchema.parse({
+      version: 1,
+      save_history: true,
+      active_thread_id: "chat-0",
+      threads: normalized.slice(0, 1),
+    });
+    expect(store.threads).toHaveLength(1);
+
+    const maxStepsErr = toFriendlyError(
+      new ApiRequestError({
+        status: 500,
+        code: "MAX_STEPS_EXCEEDED",
+        message: "Agen mencapai batas maksimum 15 langkah tool.",
+      }),
+    );
+    expect(maxStepsErr.title).toContain("Batas Langkah");
   });
 });

@@ -33,6 +33,7 @@ pub struct GatewayClient {
     base_url: String,
     api_key: Option<String>,
     routing_policy: Option<String>,
+    allow_fallback: Option<bool>,
 }
 
 impl fmt::Debug for GatewayClient {
@@ -41,6 +42,7 @@ impl fmt::Debug for GatewayClient {
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("routing_policy", &self.routing_policy)
+            .field("allow_fallback", &self.allow_fallback)
             .finish()
     }
 }
@@ -105,7 +107,15 @@ impl GatewayClient {
             base_url,
             api_key: cleaned_key,
             routing_policy: cleaned_policy,
+            allow_fallback: None,
         })
+    }
+
+    /// Configures the optional explicit fallback header (`x-neuroute-allow-fallback`).
+    #[must_use]
+    pub fn with_allow_fallback(mut self, allow_fallback: Option<bool>) -> Self {
+        self.allow_fallback = allow_fallback;
+        self
     }
 
     fn endpoint(&self, suffix: &str) -> String {
@@ -168,6 +178,12 @@ impl GatewayClient {
         }
         if let Some(ref policy) = self.routing_policy {
             builder = builder.header("x-neuroute-policy", policy);
+        }
+        if let Some(allow_fb) = self.allow_fallback {
+            builder = builder.header(
+                "x-neuroute-allow-fallback",
+                if allow_fb { "true" } else { "false" },
+            );
         }
 
         let resp = builder
@@ -266,5 +282,8 @@ fn looks_like_tool_calling_unsupported(message: &str) -> bool {
         || lower.contains("function calling is not enabled")
         || lower.contains("tool use is not supported")
         || lower.contains("tools are not supported")
-        || lower.contains("capability") && lower.contains("tool")
+        || lower.contains("support tool use")
+        || lower.contains("unsupported parameter: tools")
+        || lower.contains("tool_choice")
+        || (lower.contains("capability") && lower.contains("tool"))
 }

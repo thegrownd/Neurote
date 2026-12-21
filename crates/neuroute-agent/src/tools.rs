@@ -19,7 +19,24 @@ const MAX_SEARCH_MATCHES: usize = 100;
 const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 300;
-const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".next", "dist", ".venv"];
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".next",
+    "dist",
+    ".venv",
+    "appdata",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    "io.neuroute.desktop",
+];
+
+fn is_ignored_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    IGNORED_DIRS.contains(&lower.as_str())
+}
 
 /// Risk category of a requested local tool invocation used to drive approval prompts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +267,20 @@ pub fn default_tool_definitions() -> Vec<ToolDefinition> {
                 })),
             },
         },
+        ToolDefinition {
+            tool_type: "function".to_owned(),
+            function: FunctionDefinition {
+                name: "system_info".to_owned(),
+                description: Some(
+                    "Get safe read-only information about the local computer (OS, CPU architecture, shell, active workspace folder, and available standard user folders)."
+                        .to_owned(),
+                ),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {}
+                })),
+            },
+        },
     ]
 }
 
@@ -444,6 +475,13 @@ pub fn inspect_tool_call(
                 risk: ToolRiskLevel::RunCommand,
             })
         }
+        "system_info" => Ok(ToolPreview {
+            tool_name: "system_info".to_owned(),
+            target: sandbox.display_root().to_owned(),
+            summary: "Membaca informasi sistem lokal & folder kerja aktif".to_owned(),
+            details: None,
+            risk: ToolRiskLevel::ReadOnly,
+        }),
         other => Err(format!("Tool '{other}' tidak dikenal.")),
     }
 }
@@ -463,6 +501,7 @@ pub async fn execute_tool_call(
         "run_command" => {
             execute_run_command(sandbox, &call.function.arguments, default_timeout_secs).await
         }
+        "system_info" => execute_system_info(sandbox),
         other => ToolExecutionResult::err(format!("Tool '{other}' tidak tersedia.")),
     }
 }
@@ -739,7 +778,7 @@ fn collect_dir_entries(
         }
 
         let is_dir = file_type.is_dir();
-        if is_dir && IGNORED_DIRS.contains(&name.as_str()) {
+        if is_dir && is_ignored_dir_name(&name) {
             continue;
         }
 
@@ -866,7 +905,7 @@ fn search_recursive(
         let child = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if ft.is_dir() {
-            if IGNORED_DIRS.contains(&name.as_str()) {
+            if is_ignored_dir_name(&name) {
                 continue;
             }
             search_recursive(
@@ -1034,12 +1073,44 @@ async fn execute_run_command(
     }
 }
 
+fn execute_system_info(sandbox: &WorkspaceSandbox) -> ToolExecutionResult {
+    let os = std::env::consts::OS;
+    let family = std::env::consts::FAMILY;
+    let arch = std::env::consts::ARCH;
+    let shell = if cfg!(target_os = "windows") {
+        "powershell.exe (Windows PowerShell)"
+    } else {
+        "sh (POSIX shell)"
+    };
+    let cpu_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+
+    let mut out = format!(
+        "Sistem Lokal (NEUROUTE Local Agent Aktif):\n\
+         - OS: {os} ({family}, arsitektur {arch})\n\
+         - CPU Logical Threads: {cpu_threads}\n\
+         - Shell Terminal: {shell}\n\
+         - Folder Kerja Aktif (Workspace): {}\n",
+        sandbox.display_root()
+    );
+
+    if let Ok(entries) = fs::read_dir(sandbox.root()) {
+        let count = entries.flatten().take(100).count();
+        out.push_str(&format!("- Entri di root folder kerja: {count} item\n"));
+    }
+
+    ToolExecutionResult::ok(out)
+}
+
 fn build_shell_command(cmd_str: &str, working_dir: &Path) -> Command {
     #[cfg(target_os = "windows")]
     {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
         cmd.current_dir(working_dir);
+        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }
     #[cfg(not(target_os = "windows"))]

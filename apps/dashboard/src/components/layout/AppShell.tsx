@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { fetchRuntimeSettings } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+import { useChatSession } from "@/lib/chat-context";
 import { fetchDesktopInfo } from "@/lib/desktop-api";
 import { useUiPreferences } from "@/lib/ui-preferences";
 import { DesktopSettingsDialog } from "@/components/DesktopSettingsDialog";
@@ -132,6 +133,8 @@ const ROLE_LABELS: Record<string, string> = {
 
 export function AppShell() {
   const { principal, hasPermission, logout } = useAuth();
+  const { isSending: chatIsSending, pendingApproval: chatPendingApproval } =
+    useChatSession();
   const { uiMode, toggleUiMode, theme, toggleTheme } = useUiPreferences();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [desktopModalOpen, setDesktopModalOpen] = useState(false);
@@ -214,7 +217,23 @@ export function AppShell() {
               }
             >
               <Icon className="h-4 w-4 shrink-0" />
-              <span>{item.label}</span>
+              <span className="flex-1">{item.label}</span>
+              {item.to === "/playground" && chatPendingApproval && (
+                <Badge
+                  variant="warning"
+                  className="animate-pulse px-1.5 py-0 text-[10px]"
+                >
+                  Izin
+                </Badge>
+              )}
+              {item.to === "/playground" &&
+                !chatPendingApproval &&
+                chatIsSending && (
+                  <span
+                    className="h-2 w-2 animate-pulse rounded-full bg-emerald-500"
+                    title="AI sedang bekerja..."
+                  />
+                )}
             </NavLink>
           );
         })}

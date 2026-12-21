@@ -80,6 +80,11 @@ impl WorkspaceSandbox {
                 requested.trim()
             )));
         }
+        if Self::is_neuroute_internal_secret_path(&canonical) {
+            return Err(AgentError::PathViolation(
+                "Akses ke file kunci rahasia internal NEUROUTE diblokir demi keamanan.".to_owned(),
+            ));
+        }
         Ok(canonical)
     }
 
@@ -106,6 +111,12 @@ impl WorkspaceSandbox {
                     "Target tulis '{}' berada di luar workspace.",
                     requested.trim()
                 )));
+            }
+            if Self::is_neuroute_internal_secret_path(&canonical) {
+                return Err(AgentError::PathViolation(
+                    "Modifikasi file kunci rahasia internal NEUROUTE diblokir demi keamanan."
+                        .to_owned(),
+                ));
             }
             return Ok(canonical);
         }
@@ -154,6 +165,13 @@ impl WorkspaceSandbox {
             resolved.push(name);
         }
 
+        if Self::is_neuroute_internal_secret_path(&resolved) {
+            return Err(AgentError::PathViolation(
+                "Modifikasi file kunci rahasia internal NEUROUTE diblokir demi keamanan."
+                    .to_owned(),
+            ));
+        }
+
         Ok(resolved)
     }
 
@@ -170,6 +188,31 @@ impl WorkspaceSandbox {
         } else {
             strip_windows_verbatim_prefix(resolved)
         }
+    }
+
+    /// Hard-blocks reading or modifying NEUROUTE Desktop's own internal cryptographic secret
+    /// files (`master.key`, `local-session.secret`, `pg-local.secret`, `pg-init.pwfile`) inside
+    /// `io.neuroute.desktop`, regardless of approval mode or workspace selection.
+    #[must_use]
+    pub fn is_neuroute_internal_secret_path(path: &Path) -> bool {
+        let normalized = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !normalized.contains("io.neuroute.desktop") {
+            return false;
+        }
+        let Some(file_name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            return false;
+        };
+        matches!(
+            file_name.as_str(),
+            "master.key" | "local-session.secret" | "pg-local.secret" | "pg-init.pwfile"
+        )
     }
 
     /// Returns `true` when `path` matches common credential, private key, or secret filenames that

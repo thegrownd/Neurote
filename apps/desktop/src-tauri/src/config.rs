@@ -35,6 +35,10 @@ pub struct DesktopConfig {
     pub autostart: bool,
     #[serde(default)]
     pub password_lock_enabled: bool,
+    #[serde(default)]
+    pub agent_workspace_root: Option<String>,
+    #[serde(default = "default_agent_approval_mode")]
+    pub agent_approval_mode: String,
 }
 
 const fn default_preferred_port() -> u16 {
@@ -43,6 +47,10 @@ const fn default_preferred_port() -> u16 {
 
 const fn default_true() -> bool {
     true
+}
+
+fn default_agent_approval_mode() -> String {
+    "auto-read-only".to_owned()
 }
 
 impl Default for DesktopConfig {
@@ -54,8 +62,90 @@ impl Default for DesktopConfig {
             minimize_to_tray: true,
             autostart: false,
             password_lock_enabled: false,
+            agent_workspace_root: None,
+            agent_approval_mode: default_agent_approval_mode(),
         }
     }
+}
+
+/// Quick-pick folder shortcut shown in NEUROUTE Desktop Chat AI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceShortcut {
+    pub label: String,
+    pub path: String,
+}
+
+/// Resolves the user's home directory across Windows and Unix without external crates.
+#[must_use]
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    }
+}
+
+/// Returns standard user folder shortcuts (`Documents`, `Desktop`, `Home`) that currently exist.
+#[must_use]
+pub fn standard_workspace_shortcuts() -> Vec<WorkspaceShortcut> {
+    let mut shortcuts = Vec::new();
+    if let Some(home) = user_home_dir() {
+        let docs = home.join("Documents");
+        if docs.is_dir() {
+            shortcuts.push(WorkspaceShortcut {
+                label: "Documents".to_owned(),
+                path: docs.display().to_string(),
+            });
+        }
+        let desktop = home.join("Desktop");
+        if desktop.is_dir() {
+            shortcuts.push(WorkspaceShortcut {
+                label: "Desktop".to_owned(),
+                path: desktop.display().to_string(),
+            });
+        }
+        let downloads = home.join("Downloads");
+        if downloads.is_dir() {
+            shortcuts.push(WorkspaceShortcut {
+                label: "Downloads".to_owned(),
+                path: downloads.display().to_string(),
+            });
+        }
+        shortcuts.push(WorkspaceShortcut {
+            label: "Home".to_owned(),
+            path: home.display().to_string(),
+        });
+    }
+    shortcuts
+}
+
+/// Resolves the active default agent workspace root: prefers saved valid directory, then
+/// `Documents` → `Desktop` → `Home` → `fallback_dir`.
+#[must_use]
+pub fn resolve_agent_workspace(saved: Option<&str>, fallback_dir: &Path) -> PathBuf {
+    if let Some(raw) = saved.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(raw);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    if let Some(home) = user_home_dir() {
+        for sub in ["Documents", "Desktop"] {
+            let candidate = home.join(sub);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        return home;
+    }
+    fallback_dir.to_path_buf()
 }
 
 impl DesktopConfig {

@@ -5,11 +5,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use neuroute_agent::error::AgentError;
+use neuroute_agent::protocol::ToolProtocol;
 use neuroute_agent::sandbox::WorkspaceSandbox;
 use neuroute_agent::tools::{execute_tool_call, inspect_tool_call, ToolPreview, ToolRiskLevel};
-use neuroute_agent::{AgentCallbacks, AgentConfig, AgentLoop, ApprovalDecision, ApprovalMode};
-use neuroute_core::chat::{FunctionCall, ToolCall};
+use neuroute_agent::{
+    AgentCallbacks, AgentConfig, AgentLoop, ApprovalDecision, ApprovalMode, AsyncAgentCallbacks,
+};
+use neuroute_core::chat::{ChatMessage, FunctionCall, MessageContent, MessageRole, ToolCall};
 use serde_json::json;
 use tempfile::tempdir;
 use wiremock::matchers::{header, method, path};
@@ -447,6 +451,7 @@ async fn agent_surfaces_clear_tool_calling_unsupported_and_max_steps_errors() {
         gateway_url: server.uri(),
         model: "llama3-plain".to_owned(),
         workspace_root: dir.path().to_path_buf(),
+        tool_protocol: ToolProtocol::NativeOnly,
         ..AgentConfig::default()
     })
     .unwrap();
@@ -493,4 +498,166 @@ async fn agent_surfaces_clear_tool_calling_unsupported_and_max_steps_errors() {
 
     let loop_err = bounded.run_prompt("Loop terus", &mut cb).await.unwrap_err();
     assert!(matches!(loop_err, AgentError::MaxStepsExceeded(2)));
+}
+
+struct AsyncScriptedCallbacks {
+    decision: ApprovalDecision,
+    protocol_switched: bool,
+    approvals_requested: usize,
+    tools_executed: Vec<String>,
+}
+
+#[async_trait]
+impl AsyncAgentCallbacks for AsyncScriptedCallbacks {
+    async fn on_protocol_switched(&mut self, _reason: &str) {
+        self.protocol_switched = true;
+    }
+
+    async fn request_approval(&mut self, _preview: &ToolPreview) -> ApprovalDecision {
+        self.approvals_requested += 1;
+        self.decision.clone()
+    }
+
+    async fn on_tool_start(&mut self, preview: &ToolPreview, _auto_approved: bool) {
+        self.tools_executed.push(preview.tool_name.clone());
+    }
+}
+
+#[tokio::test]
+async fn universal_skill_fallback_works_for_free_cloud_models_without_native_tools() {
+    let dir = tempdir().unwrap();
+
+    // Verify hard-block on NEUROUTE internal secrets even inside workspace
+    let fake_neuroute = dir.path().join("io.neuroute.desktop");
+    fs::create_dir_all(&fake_neuroute).unwrap();
+    fs::write(fake_neuroute.join("master.key"), "TOP_SECRET_MASTER_KEY").unwrap();
+    let sandbox = WorkspaceSandbox::new(dir.path()).unwrap();
+    assert!(matches!(
+        sandbox.resolve_existing("io.neuroute.desktop/master.key"),
+        Err(AgentError::PathViolation(_))
+    ));
+
+    // Verify system_info read-only tool works cleanly
+    let sys_call = make_tool_call("sys1", "system_info", json!({}));
+    let sys_preview = inspect_tool_call(&sandbox, &sys_call).unwrap();
+    assert_eq!(sys_preview.risk, ToolRiskLevel::ReadOnly);
+    let sys_res = execute_tool_call(&sandbox, &sys_call, 10).await;
+    assert!(!sys_res.is_error);
+    assert!(sys_res.output.contains("NEUROUTE Local Agent Aktif"));
+
+    // Simulate a free OpenRouter cloud model whose `tool_calling` capability is Unknown:
+    // Req 1 (native tools): router rejects with HTTP 400 (FR-MOD-002)
+    // Req 2 (auto fallback, tools=None): model emits <neuroute_tool> calling system_info & run_command
+    // Req 3 (after tool results): model replies with clean final summary
+    let server = MockServer::start().await;
+    let counter = Arc::new(AtomicUsize::new(0));
+
+    let reject_native = ResponseTemplate::new(400).set_body_json(json!({
+        "error": {
+            "code": "INVALID_REQUEST",
+            "message": "Model '~deepseek/deepseek-v4-flash-latest' does not declare tool_calling as supported (state: Unknown).",
+            "request_id": "req_unknown_cap",
+            "details": null
+        }
+    }));
+
+    let shell_cmd = if cfg!(target_os = "windows") {
+        "Write-Output 'HALO_LAPTOP_OK'"
+    } else {
+        "echo HALO_LAPTOP_OK"
+    };
+    let universal_turn1 = ResponseTemplate::new(200)
+        .insert_header("x-neuroute-provider", "openrouter")
+        .insert_header("x-neuroute-model", "~deepseek/deepseek-v4-flash-latest")
+        .set_body_json(json!({
+            "id": "chatcmpl-u1",
+            "object": "chat.completion",
+            "created": 1_735_000_100,
+            "model": "~deepseek/deepseek-v4-flash-latest",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": format!(
+                        "Saya cek laptop Anda sekarang.\n<neuroute_tool>{{\"name\":\"system_info\",\"arguments\":{{}}}}</neuroute_tool>\n<neuroute_tool>{{\"name\":\"run_command\",\"arguments\":{{\"command\":\"{shell_cmd}\"}}}}</neuroute_tool>"
+                    )
+                },
+                "finish_reason": "stop"
+            }]
+        }));
+
+    let universal_turn2 = ResponseTemplate::new(200)
+        .insert_header("x-neuroute-provider", "openrouter")
+        .insert_header("x-neuroute-model", "~deepseek/deepseek-v4-flash-latest")
+        .set_body_json(json!({
+            "id": "chatcmpl-u2",
+            "object": "chat.completion",
+            "created": 1_735_000_101,
+            "model": "~deepseek/deepseek-v4-flash-latest",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Ya, saya bisa mengakses laptop Anda! Terminal mengembalikan HALO_LAPTOP_OK."
+                },
+                "finish_reason": "stop"
+            }]
+        }));
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(SequenceResponder {
+            counter: counter.clone(),
+            responses: vec![reject_native, universal_turn1, universal_turn2],
+        })
+        .mount(&server)
+        .await;
+
+    let mut agent = AgentLoop::new(AgentConfig {
+        gateway_url: server.uri(),
+        model: "~deepseek/deepseek-v4-flash-latest".to_owned(),
+        workspace_root: dir.path().to_path_buf(),
+        approval_mode: ApprovalMode::AutoReadOnly,
+        tool_protocol: ToolProtocol::Auto,
+        ..AgentConfig::default()
+    })
+    .unwrap();
+
+    // Verify seeding prior persistent chat history keeps context cleanly
+    agent.seed_history(vec![
+        ChatMessage {
+            role: MessageRole::User,
+            content: Some(MessageContent::Text("Halo sebelumnya".to_owned())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: MessageRole::Assistant,
+            content: Some(MessageContent::Text("Halo juga!".to_owned())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+    ]);
+    assert_eq!(agent.history_len(), 3);
+
+    let mut cb = AsyncScriptedCallbacks {
+        decision: ApprovalDecision::Approve,
+        protocol_switched: false,
+        approvals_requested: 0,
+        tools_executed: Vec::new(),
+    };
+
+    let summary = agent
+        .run_prompt_async("Cek laptop saya dan jalankan terminal", &mut cb)
+        .await
+        .unwrap();
+
+    assert!(summary.used_universal_protocol);
+    assert!(cb.protocol_switched);
+    assert_eq!(cb.approvals_requested, 1); // system_info auto-approved, run_command asked approval
+    assert_eq!(cb.tools_executed, vec!["system_info", "run_command"]);
+    assert_eq!(summary.tool_calls_executed, 2);
+    assert!(summary.final_answer.contains("HALO_LAPTOP_OK"));
 }

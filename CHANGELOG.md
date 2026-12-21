@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.0] - 2026-12-21 — Desktop Local AI Agent Skills (Universal Cloud Support) & Persistent Chat History
+
+### Added
+- **Built-in Laptop Access Skills directly inside NEUROUTE Desktop Chat AI (`RFC-001 §5`, `apps/desktop/src-tauri/src/desktop_agent.rs`, `PlaygroundPage.tsx`)**:
+  - Connected `crates/neuroute-agent` into NEUROUTE Desktop via localhost-only, session + CSRF protected `/api/desktop/agent/*` endpoints with live replayable SSE event streaming.
+  - Added 7th safe read-only skill **`system_info`** alongside `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, and `run_command` (Windows PowerShell with `CREATE_NO_WINDOW` / POSIX `sh`).
+  - Added inline interactive **`Izinkan Aksi Ini` / `Tolak`** approval cards right inside Chat AI, expandable skill execution timelines, 1-click native OS folder picker (**Pilih Folder**) + quick folder shortcuts (`Documents`, `Desktop`, `Downloads`, `Home`), and 3 safety modes (`Baca Otomatis, Tulis/Terminal Tanya`, `Selalu Tanya`, `Otomatis di Folder Kerja`).
+  - Added hard security block preventing agent reads/writes of NEUROUTE's own internal cryptographic secret files (`master.key`, `local-session.secret`, `pg-local.secret`, `pg-init.pwfile` inside `io.neuroute.desktop`).
+- **Universal Cloud Skill Protocol (`RFC-001 §6`, `crates/neuroute-agent/src/protocol.rs`)**:
+  - Introduced `ToolProtocol::Auto`: tries native OpenAI function calling first and automatically falls back to NEUROUTE's structured `<neuroute_tool>` prompt-bridge protocol (`tools: None`) when a free cloud model's `tool_calling` capability is `Unknown` or rejected upstream — preserving strict `FR-MOD-002` compliance while enabling **any** cloud or free AI model (OpenRouter, Gemini Free Tier, Groq, DeepSeek, Ollama) to operate local laptop skills safely.
+- **Persistent Multi-Thread Chat AI History (`RFC-001 §7`, `apps/desktop/src-tauri/src/desktop_chats.rs`, `apps/dashboard/src/lib/chat-context.tsx`)**:
+  - Lifted active chat & live agent run state into top-level `ChatSessionProvider` above `<Routes>` so switching pages or toggling Mode Sederhana ↔ Mode Pro never drops messages, active tool steps, or pending approvals (with live sidebar status indicators).
+  - Added multi-thread conversation management (**`+ Chat Baru`**, auto-titled thread list, switch/delete thread, clear all, privacy toggle) persisted locally in `%LOCALAPPDATA%\io.neuroute.desktop\local-chat-history.json` (Desktop) or user-scoped `localStorage` (Web) — strictly honoring `NFR-PRIV-001` (zero prompts stored in PostgreSQL or gateway logs).
+
+---
+
 ## [1.2.3] - 2026-12-21 — Desktop Upgrade Safety, Orphan PostgreSQL Auto-Cleanup & NSIS Hooks
 
 ### Fixed

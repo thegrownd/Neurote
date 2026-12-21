@@ -11,7 +11,7 @@ Self-hosted AI Model Router, Native Desktop App & Local AI Agent built in Rust: 
 
 <p>
   <a href="https://github.com/thegrownd/Neurote/releases/latest">
-    <img src="https://img.shields.io/badge/RELEASE-v1.2.3-E05D44?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.3" />
+    <img src="https://img.shields.io/badge/RELEASE-v1.3.0-E05D44?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.3.0" />
   </a>
   <a href="https://github.com/thegrownd/Neurote/releases">
     <img src="https://img.shields.io/github/downloads/thegrownd/Neurote/total?style=for-the-badge&label=DOWNLOADS&color=007EC6" alt="Downloads" />
@@ -37,11 +37,11 @@ Self-hosted AI Model Router, Native Desktop App & Local AI Agent built in Rust: 
 </p>
 
 <p>
-  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.3_x64-setup.exe"><strong>Download NEUROUTE Setup (.exe)</strong></a>
+  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.3.0_x64-setup.exe"><strong>Download NEUROUTE Setup (.exe)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.3_x64_en-US.msi">Download MSI</a>
+  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.3.0_x64_en-US.msi">Download MSI</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.2.3-windows-x86_64.exe">Download Local Agent CLI</a>
+  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.3.0-windows-x86_64.exe">Download Local Agent CLI</a>
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/thegrownd/Neurote/releases">All Releases</a>
   &nbsp;&middot;&nbsp;
@@ -66,12 +66,12 @@ Cocok untuk pengguna biasa maupun developer yang ingin langsung pakai tanpa repo
 
 | Package | Platform | Format | Size | Direct GitHub Download |
 | :--- | :--- | :--- | :---: | :--- |
-| **NEUROUTE Desktop Setup** *(Recommended)* | Windows 10 / 11 x64 | `.exe` (NSIS) | ~5.94 MB | [Download `NEUROUTE_1.2.3_x64-setup.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.3_x64-setup.exe) |
-| **NEUROUTE Desktop MSI** | Windows 10 / 11 x64 | `.msi` (WiX) | ~8.95 MB | [Download `NEUROUTE_1.2.3_x64_en-US.msi`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.3_x64_en-US.msi) |
-| **NEUROUTE Local AI Agent CLI** | Windows x64 | `.exe` (Portable) | ~5.49 MB | [Download `neuroute-cli-v1.2.3-windows-x86_64.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.2.3-windows-x86_64.exe) |
-| **NEUROUTE Server + CLI + Dashboard** | Linux / Windows | `.tar.gz` / `.zip` | — | [Browse All Release Artifacts (`v1.2.3`)](https://github.com/thegrownd/Neurote/releases/latest) |
+| **NEUROUTE Desktop Setup** *(Recommended)* | Windows 10 / 11 x64 | `.exe` (NSIS) | ~6.10 MB | [Download `NEUROUTE_1.3.0_x64-setup.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.3.0_x64-setup.exe) |
+| **NEUROUTE Desktop MSI** | Windows 10 / 11 x64 | `.msi` (WiX) | ~9.21 MB | [Download `NEUROUTE_1.3.0_x64_en-US.msi`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.3.0_x64_en-US.msi) |
+| **NEUROUTE Local AI Agent CLI** | Windows x64 | `.exe` (Portable) | ~5.5 MB | [Download `neuroute-cli-v1.3.0-windows-x86_64.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.3.0-windows-x86_64.exe) |
+| **NEUROUTE Server + CLI + Dashboard** | Linux / Windows | `.tar.gz` / `.zip` | — | [Browse All Release Artifacts (`v1.3.0`)](https://github.com/thegrownd/Neurote/releases/latest) |
 
-> **Cara pakai Desktop dalam 3 langkah:** Install `NEUROUTE_1.2.3_x64-setup.exe` → klik **"Mulai Cepat (Masuk Langsung)"** → tempel API Key AI Anda di menu **Pasang AI** (OpenAI, Claude, Gemini Free Tier, Groq, DeepSeek, Ollama) → langsung pakai di **Chat AI** atau hubungkan ke Cursor / VS Code!
+> **Cara pakai Desktop dalam 3 langkah:** Install `NEUROUTE_1.3.0_x64-setup.exe` → klik **"Mulai Cepat (Masuk Langsung)"** → tempel API Key AI Anda di menu **Pasang AI** (OpenAI, Claude, Gemini Free Tier, OpenRouter, Groq, DeepSeek, Ollama) → langsung pakai di **Chat AI** dengan **Skill Akses Laptop (Terminal & File)** dan **Riwayat Chat Tersimpan**!
 
 ### 2. Self-Hosted Server (1-Click Launcher atau Docker Compose)
 
@@ -154,7 +154,8 @@ Pengukuran jujur dan dapat direproduksi (Intel Core i5-7200U 2C/4T, 11.9 GB RAM,
 
 | Version | Milestone | Highlights |
 | :---: | :--- | :--- |
-| **`v1.2.3`** *(Latest)* | **Desktop Upgrade Safety, Orphan Postgres Auto-Cleanup & NSIS Hooks** | Automatic termination of orphaned NEUROUTE-owned `postgres.exe` locks (`os error 5` fix), retry directory cleanup, NSIS `PREINSTALL`/`PREUNINSTALL` hooks, and clean `RunEvent::Exit` shutdown |
+| **`v1.3.0`** *(Latest)* | **Desktop Local AI Agent Skills (All Cloud & Free AIs) + Persistent Multi-Thread Chat History** | Integrated 7 local laptop skills (`system_info`, `list_dir`, `read_file`, `write_file`, `edit_file`, `search_files`, `run_command` PowerShell/Terminal) directly into Desktop **Chat AI** with interactive **`Izinkan`/`Tolak`** approval cards, native OS folder picker, **Universal Cloud Skill Protocol** (works even on free cloud models without native `tools`), and multi-thread persistent local chat history across page switches & app restarts |
+| **`v1.2.3`** | **Desktop Upgrade Safety, Orphan Postgres Auto-Cleanup & NSIS Hooks** | Automatic termination of orphaned NEUROUTE-owned `postgres.exe` locks (`os error 5` fix), retry directory cleanup, NSIS `PREINSTALL`/`PREUNINSTALL` hooks, and clean `RunEvent::Exit` shutdown |
 | **`v1.2.2`** | **Gemini Active Model Presets, Upstream Error Fidelity & Interactive Model Picker** | Updated Google Gemini presets (`gemini-3.5-flash-lite`, `gemini-flash-latest`), honest upstream error display (including HTTP `402` balance & `404` deprecation), searchable model picker in *Pasang AI*, and auto-synced streaming toggle in *Chat AI* |
 | **`v1.2.1`** | **Desktop Self-Healing Boot & Splash Reliability Fix** | Automatic repair of incomplete local PostgreSQL runtime/pgdata extractions, zero-race-condition `BootState` Tauri IPC splash screen, working active Retry & Open Log Folder actions |
 | **`v1.2.0`** | **Native Desktop App, Simple Mode & Local AI Agent (`RFC-001`)** | Tauri v2 Windows `.exe`/`.msi` installers, Managed Local PostgreSQL 16, Mode Sederhana + Tema Gelap/Terang, plus `crates/neuroute-agent` & `apps/cli` (`neuroute-cli`) |
@@ -179,7 +180,7 @@ Lihat riwayat lengkap di [CHANGELOG.md](CHANGELOG.md).
 | Security Architecture & Checklist | [docs/security/SECURITY.md](docs/security/SECURITY.md) |
 | Developer Setup & Testing Guide | [docs/development/DEVELOPMENT.md](docs/development/DEVELOPMENT.md) |
 | Honest Benchmark Report | [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md) |
-| Release Notes & Changelog | [docs/release/RELEASE_NOTES_v1.2.3.md](docs/release/RELEASE_NOTES_v1.2.3.md) & [CHANGELOG.md](CHANGELOG.md) |
+| Release Notes & Changelog | [docs/release/RELEASE_NOTES_v1.3.0.md](docs/release/RELEASE_NOTES_v1.3.0.md) & [CHANGELOG.md](CHANGELOG.md) |
 | Full Traceability Matrix (`AC-001`–`054`) | [docs/release/TRACEABILITY_MATRIX.md](docs/release/TRACEABILITY_MATRIX.md) |
 | Contributing Guide | [CONTRIBUTING.md](CONTRIBUTING.md) |
 

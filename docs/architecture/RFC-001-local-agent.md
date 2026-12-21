@@ -76,3 +76,30 @@ Giving an LLM access to local files and shell commands introduces high-impact ri
 To ensure multi-turn parallel tool calling works consistently across all P0 providers behind NEUROUTE Gateway:
 - `GeminiAdapter` coalesces consecutive `MessageRole::Tool` messages into a single `role: "user"` turn containing multiple `functionResponse` parts and resolves function names from preceding `tool_calls` by `tool_call_id` when `msg.name` is omitted.
 - `AnthropicAdapter` coalesces consecutive `MessageRole::Tool` messages into a single `role: "user"` turn containing multiple `tool_result` blocks so `user`/`assistant` alternation remains strictly valid.
+
+---
+
+## 5. Desktop GUI Agent Plane Addendum (`v1.3.0`)
+
+`apps/desktop` (`NEUROUTE Desktop`) acts as a local personal workstation application running exclusively on `127.0.0.1`. Integrating `crates/neuroute-agent` into `apps/desktop/src-tauri` preserves the strict two-plane architecture:
+
+- **Gateway Plane (`apps/server`, `crates/neuroute-core`, `crates/neuroute-gateway`, `crates/neuroute-router`, `crates/neuroute-storage`)** remains 100% free of local filesystem and shell execution.
+- **Desktop Client Agent Plane (`apps/desktop/src-tauri/src/desktop_agent.rs`)** exposes localhost-only `/api/desktop/agent/*` endpoints guarded by `HttpOnly` session cookies, `X-CSRF-Token`, and `SystemAdmin` RBAC, communicating with NEUROUTE Gateway exclusively over `POST /v1/chat/completions`.
+- **Hard Secret Isolation:** `WorkspaceSandbox` hard-blocks access to NEUROUTE's own local secret files (`master.key`, `local-session.secret`, `pg-local.secret`, `pg-init.pwfile` inside `io.neuroute.desktop`), regardless of the chosen workspace directory or approval mode.
+- **Async Human-in-the-Loop UI Approval:** Mutating tools (`write_file`, `edit_file`), shell execution (`run_command`), and sensitive reads pause on a per-call `oneshot` channel and emit an SSE `approval_required` event until the user explicitly clicks **Izinkan** or **Tolak** in Chat AI.
+
+---
+
+## 6. Universal Cloud Skill Protocol (`ToolProtocol::Auto`)
+
+Many free cloud models (e.g., OpenRouter free tiers, newly auto-discovered models with `tool_calling = Unknown`, or text-only models) reject native OpenAI `tools` payloads or are rightly blocked by `neuroute-router` under `FR-MOD-002` (`Unknown != Supported`).
+
+- `crates/neuroute-agent` supports `ToolProtocol::Auto` (default): it attempts native OpenAI function calling first, and when the router or upstream provider signals tool-calling incompatibility, transparently switches the run to **Universal Skill Mode** (`tools: None`, `tool_choice: None` — keeping `FR-MOD-002` 100% intact).
+- In Universal Skill Mode, the agent uses a structured `<neuroute_tool>{"name": "...", "arguments": {...}}</neuroute_tool>` prompt-bridge protocol parsed locally by Rust, passing every parsed tool invocation through the **exact same** `WorkspaceSandbox` checks and human-in-the-loop approval flow as native tool calls.
+
+---
+
+## 7. Local-Device Chat History Privacy Boundary (`NFR-PRIV-001`)
+
+- NEUROUTE Gateway, PostgreSQL (`request_records`, `usage_records`), Prometheus metrics, OpenTelemetry traces, and server logs continue to store **zero user prompts or assistant responses** by default (`NFR-PRIV-001`).
+- Multi-thread Chat AI persistence in `NEUROUTE Desktop` is stored strictly client-side in `%LOCALAPPDATA%\io.neuroute.desktop\local-chat-history.json` (or user-scoped browser `localStorage` in Web Dashboard mode), bounded in size, atomically written, toggleable, and deletable with one click.

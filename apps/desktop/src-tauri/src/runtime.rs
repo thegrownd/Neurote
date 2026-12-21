@@ -20,6 +20,7 @@ use crate::config::{
     ensure_local_pg_password, ensure_local_session_secret, ensure_master_key_file,
     find_available_port, DesktopConfig, DesktopDbMode,
 };
+use crate::desktop_agent::DesktopAgentManager;
 use crate::desktop_api::{build_desktop_api_router, DesktopApiState};
 use crate::postgres::ManagedPostgres;
 
@@ -232,6 +233,7 @@ where
     };
 
     let shared_config = Arc::new(RwLock::new(config));
+    let agent_manager = Arc::new(DesktopAgentManager::new(gateway_url.clone()));
     let desktop_routes = build_desktop_api_router(DesktopApiState {
         app_handle,
         data_dir: data_dir.clone(),
@@ -239,6 +241,7 @@ where
         local_session_secret,
         config: shared_config.clone(),
         auth_service,
+        agent_manager,
     });
 
     // Desktop routes sit inside the same-origin gateway server on 127.0.0.1.
