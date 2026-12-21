@@ -112,7 +112,10 @@ struct GeminiFunctionDeclaration {
 
 fn build_gemini_request(req: &ChatCompletionRequest) -> Result<GeminiRequest, CoreError> {
     let mut system_parts = Vec::new();
-    let mut contents = Vec::new();
+    let mut contents: Vec<GeminiContent> = Vec::new();
+    let mut tool_names_by_id: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::new();
+    let mut last_was_tool_turn = false;
 
     for msg in &req.messages {
         match msg.role {
@@ -123,12 +126,14 @@ fn build_gemini_request(req: &ChatCompletionRequest) -> Result<GeminiRequest, Co
                 }
             }
             MessageRole::User => {
+                last_was_tool_turn = false;
                 contents.push(GeminiContent {
                     role: Some("user"),
                     parts: vec![json!({ "text": msg.text_content() })],
                 });
             }
             MessageRole::Assistant => {
+                last_was_tool_turn = false;
                 let mut parts = Vec::new();
                 let text = msg.text_content();
                 if !text.is_empty() {
@@ -136,6 +141,7 @@ fn build_gemini_request(req: &ChatCompletionRequest) -> Result<GeminiRequest, Co
                 }
                 if let Some(tool_calls) = &msg.tool_calls {
                     for call in tool_calls {
+                        tool_names_by_id.insert(call.id.as_str(), call.function.name.as_str());
                         let args: Value = serde_json::from_str(&call.function.arguments)
                             .unwrap_or_else(|_| json!({}));
                         parts.push(json!({
@@ -154,16 +160,34 @@ fn build_gemini_request(req: &ChatCompletionRequest) -> Result<GeminiRequest, Co
                 }
             }
             MessageRole::Tool => {
-                let fn_name = msg.name.as_deref().unwrap_or("tool");
+                let fn_name = msg
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        msg.tool_call_id
+                            .as_deref()
+                            .and_then(|id| tool_names_by_id.get(id).copied())
+                    })
+                    .unwrap_or("tool");
+                let part = json!({
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": { "content": msg.text_content() }
+                    }
+                });
+                // Gemini requires all functionResponse parts for a parallel tool turn in a single user content entry.
+                if last_was_tool_turn {
+                    if let Some(last) = contents.last_mut() {
+                        last.parts.push(part);
+                        continue;
+                    }
+                }
                 contents.push(GeminiContent {
                     role: Some("user"),
-                    parts: vec![json!({
-                        "functionResponse": {
-                            "name": fn_name,
-                            "response": { "content": msg.text_content() }
-                        }
-                    })],
+                    parts: vec![part],
                 });
+                last_was_tool_turn = true;
             }
         }
     }

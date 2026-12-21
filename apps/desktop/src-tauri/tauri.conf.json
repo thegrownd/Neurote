@@ -1,0 +1,50 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NEUROUTE",
+  "version": "1.2.0",
+  "identifier": "io.neuroute.desktop",
+  "build": {
+    "frontendDist": "../splash"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "NEUROUTE — Intelligent AI Model Router & Gateway",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 640,
+        "center": true,
+        "resizable": true,
+        "visible": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../../dashboard/dist": "dashboard"
+    },
+    "publisher": "NEUROUTE Contributors",
+    "shortDescription": "One API. Multiple AI providers. Intelligent routing.",
+    "longDescription": "NEUROUTE Desktop is an open-source, self-hosted Intelligent AI Model Router & Gateway with built-in PostgreSQL, visual routing, live AI chat, and plug-and-play app integration.",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

@@ -2,7 +2,9 @@ import React, { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
+  Check,
   Code2,
+  Copy,
   Cpu,
   MessageSquare,
   Send,
@@ -11,7 +13,6 @@ import {
   Trash2,
 } from "lucide-react";
 import {
-  ApiRequestError,
   executePlaygroundChat,
   fetchRuntimeSettings,
   listModels,
@@ -19,6 +20,7 @@ import {
   type PlaygroundResponseMeta,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
+import { toFriendlyError } from "@/lib/friendly-errors";
 import { IntegrationSnippets } from "@/components/IntegrationSnippets";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -97,6 +99,7 @@ export function PlaygroundPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastMeta, setLastMeta] = useState<PlaygroundResponseMeta | null>(null);
   const [snippetOpen, setSnippetOpen] = useState(false);
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -190,13 +193,10 @@ export function PlaygroundPage() {
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         setErrorMsg("Streaming dibatalkan oleh pengguna.");
-      } else if (err instanceof ApiRequestError) {
-        setErrorMsg(`[${err.code}] ${err.message}`);
       } else {
+        const f = toFriendlyError(err);
         setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : "Gagal mengirim permintaan ke gateway.",
+          f.suggestion ? `${f.title}: ${f.message} (${f.suggestion})` : `${f.title}: ${f.message}`,
         );
       }
       setTurns((prev) =>
@@ -362,18 +362,47 @@ export function PlaygroundPage() {
                       )}
                     </div>
                     {turn.meta && (
-                      <div className="mt-1 flex flex-wrap gap-1.5 text-[10px] text-muted-foreground">
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
                         {turn.meta.providerSlug && (
                           <span className="font-mono">
-                            provider: {turn.meta.providerSlug}
+                            AI: {turn.meta.providerSlug}
                           </span>
                         )}
                         {turn.meta.actualModel && (
                           <span className="font-mono">
-                            · model: {turn.meta.actualModel}
+                            · {turn.meta.actualModel}
                           </span>
                         )}
                         <span>· {turn.meta.latencyMs} ms</span>
+                        {turn.content && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(turn.content);
+                              setCopiedTurnId(turn.id);
+                              setTimeout(
+                                () =>
+                                  setCopiedTurnId((p) =>
+                                    p === turn.id ? null : p,
+                                  ),
+                                1500,
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 hover:text-foreground"
+                          >
+                            {copiedTurnId === turn.id ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-500" />
+                                Tersalin
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" />
+                                Salin
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

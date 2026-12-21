@@ -2,6 +2,7 @@ import React from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
+import { UiPreferencesProvider, useUiPreferences } from "@/lib/ui-preferences";
 import { AppShell } from "@/components/layout/AppShell";
 import { LoginPage } from "@/pages/LoginPage";
 import { MonitoringPage } from "@/pages/MonitoringPage";
@@ -14,6 +15,10 @@ import { LogsPage } from "@/pages/LogsPage";
 import { PlaygroundPage } from "@/pages/PlaygroundPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { TeamPage } from "@/pages/TeamPage";
+import { SimpleHomePage } from "@/pages/simple/SimpleHomePage";
+import { SimpleConnectAiPage } from "@/pages/simple/SimpleConnectAiPage";
+import { SimpleRoutingPage } from "@/pages/simple/SimpleRoutingPage";
+import { SimpleAppsPage } from "@/pages/simple/SimpleAppsPage";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -30,7 +35,7 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   if (isLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">
-        Verifying NEUROUTE session...
+        Memuat ruang kerja NEUROUTE...
       </div>
     );
   }
@@ -42,36 +47,49 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+function HomeRouteSwitch() {
+  const { uiMode } = useUiPreferences();
+  return uiMode === "simple" ? <SimpleHomePage /> : <MonitoringPage />;
+}
+
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <BrowserRouter>
-          <Routes>
-            <Route path="/login" element={<LoginPage />} />
-            <Route
-              path="/"
-              element={
-                <RequireAuth>
-                  <AppShell />
-                </RequireAuth>
-              }
-            >
-              <Route index element={<MonitoringPage />} />
-              <Route path="playground" element={<PlaygroundPage />} />
-              <Route path="providers" element={<ProvidersPage />} />
-              <Route path="models" element={<ModelsPage />} />
-              <Route path="routing-policies" element={<RoutingPoliciesPage />} />
-              <Route path="api-keys" element={<ApiKeysPage />} />
-              <Route path="usage" element={<UsagePage />} />
-              <Route path="logs" element={<LogsPage />} />
-              <Route path="team" element={<TeamPage />} />
-              <Route path="settings" element={<SettingsPage />} />
-            </Route>
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </BrowserRouter>
-      </AuthProvider>
+      <UiPreferencesProvider>
+        <AuthProvider>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/login" element={<LoginPage />} />
+              <Route
+                path="/"
+                element={
+                  <RequireAuth>
+                    <AppShell />
+                  </RequireAuth>
+                }
+              >
+                <Route index element={<HomeRouteSwitch />} />
+                {/* Simple Mode Friendly Routes */}
+                <Route path="pasang-ai" element={<SimpleConnectAiPage />} />
+                <Route path="atur-pintar" element={<SimpleRoutingPage />} />
+                <Route path="aplikasi" element={<SimpleAppsPage />} />
+                {/* Shared & Pro Control Plane Routes */}
+                <Route path="monitoring" element={<MonitoringPage />} />
+                <Route path="playground" element={<PlaygroundPage />} />
+                <Route path="providers" element={<ProvidersPage />} />
+                <Route path="models" element={<ModelsPage />} />
+                <Route path="routing-policies" element={<RoutingPoliciesPage />} />
+                <Route path="api-keys" element={<ApiKeysPage />} />
+                <Route path="usage" element={<UsagePage />} />
+                <Route path="logs" element={<LogsPage />} />
+                <Route path="team" element={<TeamPage />} />
+                <Route path="settings" element={<SettingsPage />} />
+              </Route>
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </BrowserRouter>
+        </AuthProvider>
+      </UiPreferencesProvider>
     </QueryClientProvider>
   );
 }

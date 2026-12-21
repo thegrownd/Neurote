@@ -9,6 +9,7 @@ import {
   setCsrfToken,
   type FirstRunSetupPayload,
 } from "./api";
+import { desktopQuickEnter } from "./desktop-api";
 import type { MeResponse } from "./schemas";
 
 interface AuthContextValue {
@@ -18,6 +19,7 @@ interface AuthContextValue {
   hasPermission: (permission: string) => boolean;
   login: (email: string, password: string) => Promise<void>;
   setupFirstAdmin: (payload: FirstRunSetupPayload) => Promise<void>;
+  quickEnterDesktop: () => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -66,6 +68,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await queryClient.refetchQueries({ queryKey: AUTH_QUERY_KEY });
   };
 
+  const quickEnterDesktop = async (): Promise<void> => {
+    await desktopQuickEnter();
+    await queryClient.invalidateQueries({ queryKey: AUTH_QUERY_KEY });
+    await queryClient.refetchQueries({ queryKey: AUTH_QUERY_KEY });
+  };
+
   const logout = async (): Promise<void> => {
     try {
       await logoutSession();
@@ -85,6 +93,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         hasPermission,
         login,
         setupFirstAdmin,
+        quickEnterDesktop,
         logout,
       }}
     >

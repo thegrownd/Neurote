@@ -1,11 +1,14 @@
 # Rust build artifacts & local release bundles
 /target
 /dist
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
 **/*.rs.bk
 
-# Frontend dashboard build & dependencies
+# Frontend dashboard & desktop build / dependencies
 apps/dashboard/node_modules/
 apps/dashboard/dist/
+apps/desktop/node_modules/
 
 # Local environment & secret files (NEVER commit real secrets)
 .env
@@ -15,6 +18,8 @@ apps/dashboard/dist/
 backups/
 *.key
 *.pem
+*.secret
+pg-init.pwfile
 
 # IDE & OS files
 .vscode/

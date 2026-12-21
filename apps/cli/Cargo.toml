@@ -1,0 +1,24 @@
+[package]
+name = "neuroute-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "NEUROUTE Local AI Agent CLI — Interactive REPL & single-prompt workspace agent over NEUROUTE Gateway."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "neuroute-cli"
+path = "src/main.rs"
+
+[dependencies]
+neuroute-agent = { workspace = true }
+neuroute-core = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

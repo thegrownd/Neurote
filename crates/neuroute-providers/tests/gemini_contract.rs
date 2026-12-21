@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use neuroute_core::chat::{
-    ChatCompletionRequest, ChatMessage, FunctionDefinition, MessageContent, MessageRole,
-    ToolDefinition,
+    ChatCompletionRequest, ChatMessage, FunctionCall, FunctionDefinition, MessageContent,
+    MessageRole, ToolCall, ToolDefinition,
 };
 use neuroute_core::error::ErrorCode;
 use neuroute_core::provider::{AuthType, ProviderCallContext};
@@ -241,4 +241,95 @@ async fn gemini_error_mapping_and_connection_test() {
     let conn = adapter.test_connection(&client, &ctx).await;
     assert!(conn.success);
     assert_eq!(conn.status, ProviderHealthStatus::Healthy);
+}
+
+#[tokio::test]
+async fn gemini_coalesces_parallel_tool_responses_into_single_user_turn() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .and(body_partial_json(json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "Inspect repo" }] },
+                {
+                    "role": "model",
+                    "parts": [
+                        { "functionCall": { "name": "list_dir", "args": { "path": "." } } },
+                        { "functionCall": { "name": "read_file", "args": { "path": "README.md" } } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        { "functionResponse": { "name": "list_dir", "response": { "content": "README.md" } } },
+                        { "functionResponse": { "name": "read_file", "response": { "content": "# Hello" } } }
+                    ]
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "Summary complete." }] },
+                "finishReason": "STOP"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let mut req = sample_request(false);
+    req.messages = vec![
+        ChatMessage {
+            role: MessageRole::User,
+            content: Some(MessageContent::Text("Inspect repo".to_owned())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: MessageRole::Assistant,
+            content: None,
+            name: None,
+            tool_calls: Some(vec![
+                ToolCall {
+                    id: "call_1".to_owned(),
+                    call_type: "function".to_owned(),
+                    function: FunctionCall {
+                        name: "list_dir".to_owned(),
+                        arguments: "{\"path\":\".\"}".to_owned(),
+                    },
+                },
+                ToolCall {
+                    id: "call_2".to_owned(),
+                    call_type: "function".to_owned(),
+                    function: FunctionCall {
+                        name: "read_file".to_owned(),
+                        arguments: "{\"path\":\"README.md\"}".to_owned(),
+                    },
+                },
+            ]),
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: MessageRole::Tool,
+            content: Some(MessageContent::Text("README.md".to_owned())),
+            name: None, // Resolved automatically via tool_call_id lookup
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_owned()),
+        },
+        ChatMessage {
+            role: MessageRole::Tool,
+            content: Some(MessageContent::Text("# Hello".to_owned())),
+            name: Some("read_file".to_owned()),
+            tool_calls: None,
+            tool_call_id: Some("call_2".to_owned()),
+        },
+    ];
+
+    let adapter = GeminiAdapter;
+    let client = client_for(&server, Duration::from_secs(5)).await;
+    let ctx = call_ctx(server.uri());
+
+    let resp = adapter.chat_completion(&client, &ctx, &req).await.unwrap();
+    assert_eq!(resp.choices[0].message.text_content(), "Summary complete.");
 }

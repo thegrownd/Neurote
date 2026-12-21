@@ -3,7 +3,33 @@
 @tailwind utilities;
 
 @layer base {
-  :root {
+  /* Crisp, modern Light Mode palette for everyday desktop readability */
+  :root,
+  .light {
+    --background: 210 30% 98%;
+    --foreground: 224 40% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 224 40% 12%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 224 40% 12%;
+    --primary: 234 78% 56%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 215 28% 93%;
+    --secondary-foreground: 224 35% 18%;
+    --muted: 215 24% 94%;
+    --muted-foreground: 215 16% 42%;
+    --accent: 220 30% 92%;
+    --accent-foreground: 224 40% 12%;
+    --destructive: 0 74% 48%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 215 22% 86%;
+    --input: 215 22% 84%;
+    --ring: 234 78% 56%;
+    --radius: 0.6rem;
+  }
+
+  /* Deep, sleek Dark Mode palette */
+  .dark {
     --background: 224 40% 6%;
     --foreground: 213 31% 94%;
     --card: 224 35% 9%;
@@ -23,7 +49,7 @@
     --border: 222 22% 18%;
     --input: 222 22% 18%;
     --ring: 234 89% 68%;
-    --radius: 0.5rem;
+    --radius: 0.6rem;
   }
 
   * {
@@ -31,10 +57,26 @@
   }
 
   body {
-    @apply bg-background text-foreground font-sans;
+    @apply bg-background text-foreground font-sans transition-colors duration-200;
     background-image:
       radial-gradient(circle at 12% 0%, hsla(234, 89%, 68%, 0.08), transparent 40%),
       radial-gradient(circle at 88% 12%, hsla(192, 91%, 52%, 0.06), transparent 36%);
     background-attachment: fixed;
+  }
+
+  /* Native desktop-style slim scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.5);
   }
 }

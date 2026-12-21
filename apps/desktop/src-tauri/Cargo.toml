@@ -1,0 +1,65 @@
+[package]
+name = "neuroute-desktop"
+version = "1.2.0"
+description = "NEUROUTE Desktop — Native Intelligent AI Model Router & Gateway"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["Neuroute Contributors"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+
+[lib]
+name = "neuroute_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "neuroute-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Core NEUROUTE Rust Modular Monolith crates (zero duplication with apps/server)
+neuroute-core = { path = "../../../crates/neuroute-core" }
+neuroute-observability = { path = "../../../crates/neuroute-observability" }
+neuroute-storage = { path = "../../../crates/neuroute-storage" }
+neuroute-providers = { path = "../../../crates/neuroute-providers" }
+neuroute-load-balancer = { path = "../../../crates/neuroute-load-balancer" }
+neuroute-failover = { path = "../../../crates/neuroute-failover" }
+neuroute-auth = { path = "../../../crates/neuroute-auth" }
+neuroute-usage = { path = "../../../crates/neuroute-usage" }
+neuroute-gateway = { path = "../../../crates/neuroute-gateway" }
+neuroute-server = { path = "../../server" }
+
+# Tauri v2 Native Desktop Shell & Plugins
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+
+# Built-in Managed PostgreSQL (pure Rustls, zero Docker required)
+postgresql_embedded = { version = "0.22", default-features = false, features = ["tls-rustls-ring", "theseus", "tokio"] }
+
+# Runtime, HTTP, Serialization & Crypto
+axum = { version = "0.8", features = ["json", "tokio", "http1"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+getrandom = "0.2"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"

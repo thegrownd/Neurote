@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased] — Local AI Agent CLI (`RFC-001`)
+
+### Added
+- **Architecture RFC (`docs/architecture/RFC-001-local-agent.md`)**: Formally extends post-`v1.0.0` scope with a strictly isolated Client Agent Plane (`crates/neuroute-agent` + `apps/cli`) communicating solely over NEUROUTE's public `/v1/*` OpenAI-compatible API.
+- **Core Local Agent Engine (`crates/neuroute-agent`)**:
+  - `WorkspaceSandbox` enforcing canonical workspace boundaries against path traversal (`../`), external absolute paths, Windows UNC escapes, and symlink escapes, plus sensitive-file detection (`.env`, `master.key`, `*.pem`, `*.key`, etc.).
+  - 6 built-in local tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `run_command` with PowerShell/`sh` support, hard timeout, `kill_on_drop`, and bounded 32 KiB output caps).
+  - `AgentLoop` & `GatewayClient` (pure Rustls) with `ApprovalMode` (`AutoReadOnly` default, `Ask`, `AutoAll`), `max_steps` loop guard, in-memory-only privacy, redacted `Debug` output, honest upstream token display, and clear `ToolCallingUnsupported` diagnostics.
+- **Interactive & Single-Prompt CLI (`apps/cli` → `neuroute-cli`)**: Supports single-prompt execution, interactive REPL (`/help`, `/models`, `/model`, `/approval`, `/workspace`, `/clear`, `/exit`), automatic model discovery from `GET /v1/models`, and interactive `[y/N]` security confirmation prompts.
+
+### Fixed
+- **Multi-Turn Parallel Tool Calling (`neuroute-providers`)**: Updated `GeminiAdapter` and `AnthropicAdapter` to coalesce consecutive `MessageRole::Tool` messages into a single `"user"` turn (and resolve Gemini function names from preceding `tool_calls` by `tool_call_id`) with new contract tests.
+
+---
+
+## [1.2.0] - 2026-12-21 — NEUROUTE Desktop & Simple Mode (`RFC-002`)
+
+### Added
+- **Native Desktop Application (`apps/desktop`, Tauri v2 + Rust)**:
+  - Standalone Windows executable (`neuroute-desktop.exe`) plus native Windows installers (`NEUROUTE_1.2.0_x64-setup.exe` NSIS ~5.86 MiB & `NEUROUTE_1.2.0_x64_en-US.msi` ~8.86 MiB) with custom NEUROUTE neural app icon and System Tray icon.
+  - **Zero-Docker Managed Local PostgreSQL (`postgresql_embedded`)**: Automatically sets up and runs a private persistent PostgreSQL 16 instance inside `%LOCALAPPDATA%\io.neuroute.desktop\` with auto-generated 32-byte AEAD master key, automatic free-port selection (`8080`+), in-process `neuroute-gateway` serving bundled Dashboard SPA on the exact same origin (`HttpOnly` cookie + CSRF), and optional switch to External PostgreSQL.
+  - **Native Desktop Lifecycle**: Animated native Splash Screen with real-time boot progress, Single-Instance window focus guard, Minimize-to-System-Tray background gateway mode (right-click menu: Open, Copy Gateway `/v1` URL, Open Data Folder, Graceful Quit & Shutdown), optional Windows Autostart, and 1-click Local Personal Mode (`POST /api/desktop/quick-enter`) with toggleable Password Lock.
+- **Simple Mode (User Biasa) + Pro Mode Toggle + Dark/Light Theme (`apps/dashboard`)**:
+  - **Simple Mode** default in plain, friendly Indonesian with 5 everyday screens: **Beranda** (live status + 1-click gateway URL copy + 3-step checklist), **Chat AI** (clean streaming chat with 1-click Copy & friendly error hints), **Pasang AI** (unified 1-step Provider API key paste + auto-test + automatic model import), **Atur Pintar** (1-click cards: *Paling Hemat*, *Paling Cepat*, *Anti Gangguan*, *Bagi Beban Merata* + drag-free priority order), and **Hubungkan Aplikasi** (1-click key generation & copy-paste guides for Cursor, VS Code Cline/Continue, Open WebUI, Python, JS, `.env`).
+  - **1-Click Mode Switch & Theme Switch**: Instant toggle between **Mode Sederhana** and **Mode Pro / Admin**, instant **Tema Gelap / Terang (Dark / Light)** switcher, and plain-Indonesian `toFriendlyError` mapping.
+
+---
+
 ## [1.1.0] - 2026-12-21 — Soft-Code & Plug-and-Play App Experience (`RFC-001`)
 
 ### Added

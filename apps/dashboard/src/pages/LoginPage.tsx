@@ -8,11 +8,14 @@ import {
   Eye,
   EyeOff,
   Lock,
+  Monitor,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import { ApiRequestError, fetchSetupStatus } from "@/lib/api";
+import { fetchDesktopInfo } from "@/lib/desktop-api";
+import { toFriendlyError } from "@/lib/friendly-errors";
 import { FirstRunSetupFormSchema, LoginFormSchema } from "@/lib/schemas";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -27,7 +30,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
 export function LoginPage() {
-  const { isAuthenticated, login, setupFirstAdmin } = useAuth();
+  const { isAuthenticated, login, setupFirstAdmin, quickEnterDesktop } =
+    useAuth();
   const navigate = useNavigate();
 
   const { data: setupStatus, isLoading: checkingSetup } = useQuery({
@@ -35,6 +39,13 @@ export function LoginPage() {
     queryFn: fetchSetupStatus,
     retry: 2,
     staleTime: 0,
+  });
+
+  const { data: desktopInfo } = useQuery({
+    queryKey: ["desktop", "info"],
+    queryFn: fetchDesktopInfo,
+    retry: false,
+    staleTime: 30_000,
   });
 
   const [email, setEmail] = useState("");
@@ -53,6 +64,23 @@ export function LoginPage() {
   }
 
   const isSetupMode = setupStatus?.setup_required === true;
+  const canQuickEnterDesktop =
+    desktopInfo?.is_desktop === true &&
+    desktopInfo.local_quick_mode_available === true;
+
+  const handleDesktopQuickEnter = async () => {
+    setErrorMessage(null);
+    setRateLimited(false);
+    setSubmitting(true);
+    try {
+      await quickEnterDesktop();
+      navigate("/", { replace: true });
+    } catch (err) {
+      setErrorMessage(toFriendlyError(err).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const inferDisplayName = (rawEmail: string): string => {
     const prefix = rawEmail.split("@")[0]?.trim();
@@ -149,6 +177,36 @@ export function LoginPage() {
             Intelligent AI Model Router &amp; Gateway — Control Plane
           </p>
         </div>
+
+        {canQuickEnterDesktop && (
+          <Card className="border-emerald-500/40 bg-gradient-to-br from-emerald-500/10 via-card to-card">
+            <CardHeader className="pb-3">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Monitor className="h-4 w-4 text-emerald-500" />
+                <span>NEUROUTE Desktop — Mode Pribadi</span>
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Langsung masuk ke aplikasi tanpa perlu mengetik login berulang di
+                komputer pribadi Anda. Anda tetap bisa menyalakan kunci password
+                kapan saja di Preferensi Desktop.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <Button
+                type="button"
+                className="w-full"
+                size="lg"
+                disabled={submitting}
+                onClick={() => void handleDesktopQuickEnter()}
+              >
+                <Sparkles className="h-4 w-4" />
+                {submitting
+                  ? "Menyiapkan ruang kerja lokal..."
+                  : "Mulai Cepat (Masuk Langsung)"}
+              </Button>
+            </CardContent>
+          </Card>
+        )}
 
         <Card className={isSetupMode ? "border-primary/40" : undefined}>
           <CardHeader>

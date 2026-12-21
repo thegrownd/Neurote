@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "apps/server",
+    "apps/cli",
     "crates/neuroute-core",
     "crates/neuroute-config",
     "crates/neuroute-observability",
@@ -13,6 +14,10 @@ members = [
     "crates/neuroute-auth",
     "crates/neuroute-usage",
     "crates/neuroute-gateway",
+    "crates/neuroute-agent",
+]
+exclude = [
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
@@ -46,6 +51,8 @@ neuroute-failover = { path = "crates/neuroute-failover" }
 neuroute-auth = { path = "crates/neuroute-auth" }
 neuroute-usage = { path = "crates/neuroute-usage" }
 neuroute-gateway = { path = "crates/neuroute-gateway" }
+neuroute-agent = { path = "crates/neuroute-agent" }
+clap = { version = "4", features = ["derive", "env"] }
 
 # Async, HTTP & Streaming
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }

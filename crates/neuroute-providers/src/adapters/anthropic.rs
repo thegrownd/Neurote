@@ -101,7 +101,8 @@ fn build_anthropic_request(
     stream: bool,
 ) -> Result<AnthropicRequest, CoreError> {
     let mut system_parts = Vec::new();
-    let mut messages = Vec::new();
+    let mut messages: Vec<AnthropicMessage> = Vec::new();
+    let mut last_was_tool_result = false;
 
     for msg in &req.messages {
         match msg.role {
@@ -112,12 +113,14 @@ fn build_anthropic_request(
                 }
             }
             MessageRole::User => {
+                last_was_tool_result = false;
                 messages.push(AnthropicMessage {
                     role: "user",
                     content: Value::String(msg.text_content()),
                 });
             }
             MessageRole::Assistant => {
+                last_was_tool_result = false;
                 if let Some(tool_calls) = &msg.tool_calls {
                     let mut blocks = Vec::new();
                     let text = msg.text_content();
@@ -147,14 +150,28 @@ fn build_anthropic_request(
             }
             MessageRole::Tool => {
                 let tool_use_id = msg.tool_call_id.as_deref().unwrap_or("tool_call");
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": msg.text_content()
+                });
+                // Anthropic strictly requires alternating user/assistant turns, so parallel tool
+                // responses must be coalesced into a single user message with multiple blocks.
+                if last_was_tool_result {
+                    if let Some(AnthropicMessage {
+                        content: Value::Array(blocks),
+                        ..
+                    }) = messages.last_mut()
+                    {
+                        blocks.push(block);
+                        continue;
+                    }
+                }
                 messages.push(AnthropicMessage {
                     role: "user",
-                    content: json!([{
-                        "type": "tool_result",
-                        "tool_use_id": tool_use_id,
-                        "content": msg.text_content()
-                    }]),
+                    content: Value::Array(vec![block]),
                 });
+                last_was_tool_result = true;
             }
         }
     }

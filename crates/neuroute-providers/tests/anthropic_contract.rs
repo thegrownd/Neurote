@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use neuroute_core::chat::{
-    ChatCompletionRequest, ChatMessage, FunctionDefinition, MessageContent, MessageRole,
-    ToolDefinition,
+    ChatCompletionRequest, ChatMessage, FunctionCall, FunctionDefinition, MessageContent,
+    MessageRole, ToolCall, ToolDefinition,
 };
 use neuroute_core::error::ErrorCode;
 use neuroute_core::provider::{AuthType, ProviderCallContext};
@@ -263,4 +263,97 @@ async fn anthropic_error_mapping_and_connection_test() {
     let conn = adapter.test_connection(&client, &ctx).await;
     assert!(conn.success);
     assert_eq!(conn.status, ProviderHealthStatus::Healthy);
+}
+
+#[tokio::test]
+async fn anthropic_coalesces_parallel_tool_results_into_single_user_message() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(json!({
+            "messages": [
+                { "role": "user", "content": "Inspect files" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "tool_use", "id": "toolu_1", "name": "list_dir", "input": { "path": "." } },
+                        { "type": "tool_use", "id": "toolu_2", "name": "read_file", "input": { "path": "Cargo.toml" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_1", "content": "Cargo.toml" },
+                        { "type": "tool_result", "tool_use_id": "toolu_2", "content": "[workspace]" }
+                    ]
+                }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_parallel_ok",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": "Done inspecting."}],
+            "stop_reason": "end_turn"
+        })))
+        .mount(&server)
+        .await;
+
+    let mut req = sample_request(false);
+    req.messages = vec![
+        ChatMessage {
+            role: MessageRole::User,
+            content: Some(MessageContent::Text("Inspect files".to_owned())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: MessageRole::Assistant,
+            content: None,
+            name: None,
+            tool_calls: Some(vec![
+                ToolCall {
+                    id: "toolu_1".to_owned(),
+                    call_type: "function".to_owned(),
+                    function: FunctionCall {
+                        name: "list_dir".to_owned(),
+                        arguments: "{\"path\":\".\"}".to_owned(),
+                    },
+                },
+                ToolCall {
+                    id: "toolu_2".to_owned(),
+                    call_type: "function".to_owned(),
+                    function: FunctionCall {
+                        name: "read_file".to_owned(),
+                        arguments: "{\"path\":\"Cargo.toml\"}".to_owned(),
+                    },
+                },
+            ]),
+            tool_call_id: None,
+        },
+        ChatMessage {
+            role: MessageRole::Tool,
+            content: Some(MessageContent::Text("Cargo.toml".to_owned())),
+            name: Some("list_dir".to_owned()),
+            tool_calls: None,
+            tool_call_id: Some("toolu_1".to_owned()),
+        },
+        ChatMessage {
+            role: MessageRole::Tool,
+            content: Some(MessageContent::Text("[workspace]".to_owned())),
+            name: Some("read_file".to_owned()),
+            tool_calls: None,
+            tool_call_id: Some("toolu_2".to_owned()),
+        },
+    ];
+
+    let adapter = AnthropicAdapter;
+    let client = client_for(&server, Duration::from_secs(5)).await;
+    let ctx = call_ctx(server.uri());
+
+    let resp = adapter.chat_completion(&client, &ctx, &req).await.unwrap();
+    assert_eq!(resp.choices[0].message.text_content(), "Done inspecting.");
 }
