@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 1.0.0)"
+        description: "Release version without leading v (e.g. 1.2.0)"
         required: true
-        default: "1.0.0"
+        default: "1.2.0"
 
 permissions:
   contents: write
@@ -34,11 +34,13 @@ jobs:
           cache: npm
           cache-dependency-path: apps/dashboard/package-lock.json
 
-      - name: Build & package Linux release artifacts
+      - name: Build & package Linux server, dashboard, and CLI artifacts
         run: |
           VER="${{ github.event.inputs.version || github.ref_name }}"
           VER="${VER#v}"
           bash scripts/build-release.sh "$VER"
+          cargo build --release --locked -p neuroute-cli
+          tar -C target/release -czf "dist/releases/v${VER}/neuroute-cli-v${VER}-linux-x86_64.tar.gz" neuroute-cli
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
@@ -47,7 +49,7 @@ jobs:
           path: dist/releases/v*/neuroute-*
 
   build-windows:
-    name: Package Windows x86_64 Release
+    name: Package Windows x86_64 Server, CLI & Desktop Installers
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -65,21 +67,36 @@ jobs:
           cache: npm
           cache-dependency-path: apps/dashboard/package-lock.json
 
-      - name: Install dashboard dependencies
-        working-directory: apps/dashboard
-        run: npm ci
+      - name: Install dashboard & desktop CLI dependencies
+        shell: pwsh
+        run: |
+          npm --prefix apps/dashboard ci
+          npm --prefix apps/desktop ci
 
-      - name: Build & package Windows release artifacts
+      - name: Build & package Windows server, CLI, and Desktop installers
         shell: pwsh
         run: |
           $ver = "${{ github.event.inputs.version || github.ref_name }}" -replace '^v',''
           .\scripts\build-release.ps1 -Version $ver
 
+          cargo build --release --locked -p neuroute-cli
+          if ($LASTEXITCODE -ne 0) { throw "neuroute-cli build failed" }
+          Copy-Item "target\release\neuroute-cli.exe" "dist\releases\v$ver\neuroute-cli-v$ver-windows-x86_64.exe" -Force
+
+          npm --prefix apps/desktop run tauri:build
+          if ($LASTEXITCODE -ne 0) { throw "NEUROUTE Desktop tauri:build failed" }
+          Copy-Item "apps\desktop\src-tauri\target\release\bundle\nsis\NEUROUTE_*_x64-setup.exe" "dist\releases\v$ver\" -Force
+          Copy-Item "apps\desktop\src-tauri\target\release\bundle\msi\NEUROUTE_*_x64_en-US.msi" "dist\releases\v$ver\" -Force
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x86_64
-          path: dist/releases/v*/neuroute-server-*-windows-x86_64.zip
+          path: |
+            dist/releases/v*/neuroute-server-*-windows-x86_64.zip
+            dist/releases/v*/neuroute-cli-*-windows-x86_64.exe
+            dist/releases/v*/NEUROUTE_*_x64-setup.exe
+            dist/releases/v*/NEUROUTE_*_x64_en-US.msi
 
   publish-release:
     name: Publish GitHub Release
@@ -89,7 +106,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
         with:
           path: release-bundle
           merge-multiple: true
@@ -101,5 +119,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: "NEUROUTE ${{ github.ref_name }}"
           body_path: docs/release/RELEASE_NOTES_${{ github.ref_name }}.md
+          generate_release_notes: true
           files: release-bundle/*
