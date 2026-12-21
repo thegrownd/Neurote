@@ -29,6 +29,9 @@ const DEFAULT_RETRY_MAX_BACKOFF_MS: u64 = 2_000;
 const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 5;
 const DEFAULT_CB_OPEN_SECS: u64 = 30;
 const DEFAULT_CB_HALF_OPEN_MAX_PROBES: u32 = 1;
+const DEFAULT_RATE_LIMIT_RPM: u32 = 60;
+const DEFAULT_LOGIN_RATE_LIMIT_RPM: u32 = 10;
+const DEFAULT_SESSION_TTL_HOURS: u64 = 24;
 
 /// Validated logging level (`NEUROUTE_LOG_LEVEL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -375,6 +378,77 @@ impl AppConfig {
             }
         }
 
+        let default_require_api_key = matches!(env, Environment::Staging | Environment::Production);
+        let require_api_key = resolve_bool(
+            env_map,
+            "NEUROUTE_REQUIRE_API_KEY",
+            file_cfg.security.as_ref().and_then(|s| s.require_api_key),
+            default_require_api_key,
+            &mut errors,
+        );
+        if matches!(env, Environment::Staging | Environment::Production) && !require_api_key {
+            errors.push(format!(
+                "NEUROUTE_REQUIRE_API_KEY=false is forbidden when NEUROUTE_ENV={env} (NFR-SEC-004)"
+            ));
+        }
+
+        let rate_limit_default_rpm = resolve_u32(
+            env_map,
+            "NEUROUTE_RATE_LIMIT_DEFAULT_RPM",
+            file_cfg
+                .security
+                .as_ref()
+                .and_then(|s| s.rate_limit_default_rpm),
+            DEFAULT_RATE_LIMIT_RPM,
+            &mut errors,
+        );
+        if rate_limit_default_rpm == 0 {
+            errors.push("NEUROUTE_RATE_LIMIT_DEFAULT_RPM must be at least 1".to_owned());
+        }
+
+        let login_rate_limit_rpm = resolve_u32(
+            env_map,
+            "NEUROUTE_LOGIN_RATE_LIMIT_RPM",
+            file_cfg
+                .security
+                .as_ref()
+                .and_then(|s| s.login_rate_limit_rpm),
+            DEFAULT_LOGIN_RATE_LIMIT_RPM,
+            &mut errors,
+        );
+        if login_rate_limit_rpm == 0 {
+            errors.push("NEUROUTE_LOGIN_RATE_LIMIT_RPM must be at least 1".to_owned());
+        }
+
+        let session_ttl_hours = resolve_u64(
+            env_map,
+            "NEUROUTE_SESSION_TTL_HOURS",
+            file_cfg.security.as_ref().and_then(|s| s.session_ttl_hours),
+            DEFAULT_SESSION_TTL_HOURS,
+            &mut errors,
+        );
+        if session_ttl_hours == 0 {
+            errors.push("NEUROUTE_SESSION_TTL_HOURS must be at least 1".to_owned());
+        }
+
+        let default_cookie_secure = matches!(env, Environment::Staging | Environment::Production);
+        let session_cookie_secure = resolve_bool(
+            env_map,
+            "NEUROUTE_SESSION_COOKIE_SECURE",
+            file_cfg
+                .security
+                .as_ref()
+                .and_then(|s| s.session_cookie_secure),
+            default_cookie_secure,
+            &mut errors,
+        );
+        if env.is_production() && !session_cookie_secure {
+            errors.push(
+                "NEUROUTE_SESSION_COOKIE_SECURE=false is forbidden when NEUROUTE_ENV=production (NFR-SEC-010)"
+                    .to_owned(),
+            );
+        }
+
         // 7. Failover, safe retry, circuit breaker, and concurrency limits
         let retry_max_attempts = resolve_u32(
             env_map,
@@ -528,6 +602,11 @@ impl AppConfig {
                 ssrf_allow_private_networks,
                 ssrf_allowed_hosts,
                 admin_bootstrap_token,
+                require_api_key,
+                rate_limit_default_rpm,
+                login_rate_limit_rpm,
+                session_ttl_hours,
+                session_cookie_secure,
             },
             failover: FailoverConfig {
                 max_attempts: retry_max_attempts,
@@ -583,6 +662,11 @@ pub struct SecurityConfig {
     pub ssrf_allow_private_networks: bool,
     pub ssrf_allowed_hosts: Vec<String>,
     pub admin_bootstrap_token: Option<SecretString>,
+    pub require_api_key: bool,
+    pub rate_limit_default_rpm: u32,
+    pub login_rate_limit_rpm: u32,
+    pub session_ttl_hours: u64,
+    pub session_cookie_secure: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -649,6 +733,11 @@ struct FileSecurityConfig {
     ssrf_allow_private_networks: Option<bool>,
     ssrf_allowed_hosts: Option<Vec<String>>,
     admin_bootstrap_token: Option<String>,
+    require_api_key: Option<bool>,
+    rate_limit_default_rpm: Option<u32>,
+    login_rate_limit_rpm: Option<u32>,
+    session_ttl_hours: Option<u64>,
+    session_cookie_secure: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1136,6 +1225,11 @@ admin_bootstrap_token = "staging-bootstrap-token-0123456789"
         let mut env = base_valid_env(key_file.path());
         env.insert("NEUROUTE_ENV".to_owned(), "production".to_owned());
         env.insert("NEUROUTE_SSRF_ALLOW_HTTP".to_owned(), "true".to_owned());
+        env.insert("NEUROUTE_REQUIRE_API_KEY".to_owned(), "false".to_owned());
+        env.insert(
+            "NEUROUTE_SESSION_COOKIE_SECURE".to_owned(),
+            "false".to_owned(),
+        );
 
         let err = AppConfig::load_from_sources(None, &env).unwrap_err();
         match err {
@@ -1146,6 +1240,12 @@ admin_bootstrap_token = "staging-bootstrap-token-0123456789"
                 assert!(issues
                     .iter()
                     .any(|m| m.contains("NEUROUTE_ADMIN_BOOTSTRAP_TOKEN")));
+                assert!(issues
+                    .iter()
+                    .any(|m| m.contains("NEUROUTE_REQUIRE_API_KEY")));
+                assert!(issues
+                    .iter()
+                    .any(|m| m.contains("NEUROUTE_SESSION_COOKIE_SECURE")));
             }
             other => panic!("expected validation error, got {other:?}"),
         }

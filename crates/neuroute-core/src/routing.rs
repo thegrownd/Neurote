@@ -175,6 +175,7 @@ const fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingPolicyView {
     pub id: Uuid,
+    pub organization_id: Uuid,
     pub project_id: Uuid,
     pub name: String,
     pub strategy: RoutingStrategy,
@@ -318,6 +319,9 @@ pub struct RoutingDecisionTrace {
 /// Per-request routing options extracted from explicit client headers or API key scopes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestRoutingOptions {
+    pub organization_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub api_key_id: Option<Uuid>,
     pub policy_ref: Option<String>,
     pub allow_fallback: Option<bool>,
     pub idempotency_key: Option<String>,
@@ -337,7 +341,10 @@ pub trait RoutingPolicyRepository: Send + Sync + fmt::Debug {
 
     async fn get_policy_by_id(&self, id: Uuid) -> Result<Option<RoutingPolicyView>, CoreError>;
 
-    async fn list_policies(&self) -> Result<Vec<RoutingPolicyView>, CoreError>;
+    async fn list_policies(
+        &self,
+        org_scope: Option<Uuid>,
+    ) -> Result<Vec<RoutingPolicyView>, CoreError>;
 
     async fn update_policy(
         &self,
@@ -345,9 +352,10 @@ pub trait RoutingPolicyRepository: Send + Sync + fmt::Debug {
         command: &UpdateRoutingPolicyCommand,
     ) -> Result<RoutingPolicyView, CoreError>;
 
-    /// Resolves an active routing policy by UUID or name (or returns `None` when none matched).
+    /// Resolves an active routing policy by UUID or name within an optional tenant project scope.
     async fn find_active_policy(
         &self,
+        project_scope: Option<Uuid>,
         policy_ref: &str,
     ) -> Result<Option<RoutingPolicyView>, CoreError>;
 

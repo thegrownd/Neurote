@@ -82,7 +82,7 @@ async fn routing_policy_crud_traces_and_failover_events_persist() {
 
     // 2. Lookup by name and update (bumps version).
     let found = db
-        .find_active_policy("cost-optimized")
+        .find_active_policy(None, "cost-optimized")
         .await
         .expect("find active")
         .expect("policy found");

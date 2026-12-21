@@ -28,6 +28,11 @@ ssrf_allow_http = false
 ssrf_allow_private_networks = false
 ssrf_allowed_hosts = []
 # admin_bootstrap_token = "replace-with-strong-random-token" # Required in staging/production
+require_api_key = false # Always true (cannot be disabled) in staging/production
+rate_limit_default_rpm = 60
+login_rate_limit_rpm = 10
+session_ttl_hours = 24
+session_cookie_secure = false # Always true in production
 
 [failover]
 max_attempts = 2

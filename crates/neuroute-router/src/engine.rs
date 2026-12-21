@@ -71,6 +71,7 @@ impl RoutingEngine {
             return RoutingEvaluation {
                 trace: build_failed_trace(
                     request_id,
+                    options.project_id,
                     policy,
                     strategy,
                     &requested_model,
@@ -203,7 +204,7 @@ impl RoutingEngine {
                 let trace = RoutingDecisionTrace {
                     id: Uuid::new_v4(),
                     request_id: request_id.as_str().to_owned(),
-                    project_id: policy.map(|p| p.project_id),
+                    project_id: options.project_id.or_else(|| policy.map(|p| p.project_id)),
                     policy_id: policy.map(|p| p.id),
                     policy_name: policy.map(|p| p.name.clone()),
                     strategy,
@@ -233,6 +234,7 @@ impl RoutingEngine {
                     select_failure_error(&requested_model, &all_candidates_summary, &excluded);
                 let trace = build_failed_trace(
                     request_id,
+                    options.project_id,
                     policy,
                     strategy,
                     &requested_model,
@@ -579,6 +581,16 @@ fn select_failure_error(
     if !excluded.is_empty()
         && excluded
             .iter()
+            .all(|e| e.reason == ExclusionReason::PermissionDenied)
+    {
+        return CoreError::Forbidden(format!(
+            "Caller is not permitted to access model '{requested_model}'."
+        ));
+    }
+
+    if !excluded.is_empty()
+        && excluded
+            .iter()
             .all(|e| e.reason == ExclusionReason::UnsupportedCapability)
     {
         return CoreError::InvalidRequest(excluded[0].detail.clone());
@@ -602,8 +614,10 @@ fn select_failure_error(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_failed_trace(
     request_id: &RequestId,
+    project_id: Option<Uuid>,
     policy: Option<&RoutingPolicyView>,
     strategy: RoutingStrategy,
     requested_model: &str,
@@ -614,7 +628,7 @@ fn build_failed_trace(
     RoutingDecisionTrace {
         id: Uuid::new_v4(),
         request_id: request_id.as_str().to_owned(),
-        project_id: policy.map(|p| p.project_id),
+        project_id: project_id.or_else(|| policy.map(|p| p.project_id)),
         policy_id: policy.map(|p| p.id),
         policy_name: policy.map(|p| p.name.clone()),
         strategy,

@@ -1,3 +1,5 @@
+pub mod audit;
+pub mod auth;
 pub mod chat;
 pub mod error;
 pub mod failover;
@@ -7,6 +9,7 @@ pub mod provider;
 pub mod routing;
 pub mod services;
 pub mod types;
+pub mod usage;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

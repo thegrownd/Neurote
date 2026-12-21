@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use neuroute_core::auth::AuthenticatedApiKey;
 use neuroute_core::chat::{ChatChunkStream, ChatCompletionRequest};
 use neuroute_core::error::CoreError;
 use neuroute_core::model::{ModelCapabilities, ModelView};
@@ -75,15 +76,31 @@ impl From<ModelView> for PublicModelObject {
 }
 
 /// `GET /v1/models` — OpenAI-compatible listing of enabled models on active providers (`FR-API-002`).
+/// When authenticated with a scoped Virtual API Key, filters models to permitted providers/models.
 pub async fn list_models(
     State(state): State<GatewayState>,
     Extension(request_id): Extension<RequestId>,
+    authed_key: Option<Extension<AuthenticatedApiKey>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let models = state
+    let mut models = state
         .chat
         .list_public_models()
         .await
         .map_err(|err| ApiError::new(err, request_id))?;
+
+    if let Some(Extension(key)) = authed_key {
+        if let Some(ref allowed_providers) = key.constraints.allowed_providers {
+            models.retain(|m| allowed_providers.contains(&m.provider_id));
+        }
+        if let Some(ref allowed_models) = key.constraints.allowed_models {
+            models.retain(|m| {
+                let scoped = format!("{}/{}", m.provider_slug, m.model_identifier);
+                allowed_models
+                    .iter()
+                    .any(|allowed| allowed == &m.model_identifier || allowed == &scoped)
+            });
+        }
+    }
 
     let data = models.into_iter().map(PublicModelObject::from).collect();
     Ok((
@@ -98,8 +115,9 @@ pub async fn list_models(
 fn extract_routing_options(
     headers: &HeaderMap,
     request_id: &RequestId,
+    authed_key: Option<&AuthenticatedApiKey>,
 ) -> Result<RequestRoutingOptions, ApiError> {
-    let policy_ref = headers
+    let header_policy = headers
         .get(HEADER_POLICY)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_owned())
@@ -131,11 +149,19 @@ fn extract_routing_options(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
+    let policy_ref =
+        header_policy.or_else(|| authed_key.and_then(|k| k.constraints.default_policy_ref.clone()));
+
     Ok(RequestRoutingOptions {
+        organization_id: authed_key.map(|k| k.organization_id),
+        project_id: authed_key.map(|k| k.project_id),
+        api_key_id: authed_key.map(|k| k.api_key_id),
         policy_ref,
         allow_fallback,
         idempotency_key,
-        ..RequestRoutingOptions::default()
+        allowed_providers: authed_key.and_then(|k| k.constraints.allowed_providers.clone()),
+        allowed_models: authed_key.and_then(|k| k.constraints.allowed_models.clone()),
+        excluded_providers: None,
     })
 }
 
@@ -163,11 +189,13 @@ fn attach_routing_headers(
 pub async fn chat_completions(
     State(state): State<GatewayState>,
     Extension(request_id): Extension<RequestId>,
+    authed_key: Option<Extension<AuthenticatedApiKey>>,
     headers: HeaderMap,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let req = extract_json(payload, &request_id)?;
-    let routing_opts = extract_routing_options(&headers, &request_id)?;
+    let key_ref = authed_key.as_ref().map(|Extension(k)| k);
+    let routing_opts = extract_routing_options(&headers, &request_id, key_ref)?;
 
     if req.stream {
         let routed = state

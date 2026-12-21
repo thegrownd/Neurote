@@ -4,23 +4,24 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_core::Stream;
 use neuroute_core::chat::{
     ChatChunkStream, ChatCompletionChunk, ChatCompletionRequest, RoutedChatResponse,
-    RoutedChatStream,
+    RoutedChatStream, TokenUsage,
 };
-use neuroute_core::error::CoreError;
+use neuroute_core::error::{CoreError, ErrorCode};
 use neuroute_core::failover::{
     FailoverAction, FailoverEvent, FailureClass, RetryPolicy, UpstreamExecutor,
 };
 use neuroute_core::model::{ModelRepository, ModelView};
 use neuroute_core::routing::{
     CreateRoutingPolicyCommand, RequestRoutingOptions, RoutingPolicyRepository, RoutingPolicyView,
-    UpdateRoutingPolicyCommand,
+    UpdateRoutingPolicyCommand, DEFAULT_PROJECT_ID,
 };
 use neuroute_core::services::{ChatGatewayService, RoutingPolicyAdminService};
 use neuroute_core::types::RequestId;
+use neuroute_core::usage::{CompletedRequestEvent, RequestStatus, UsageRecorder};
 use neuroute_load_balancer::{ConnectionLease, LatencyTracker, LoadBalancer};
 use neuroute_router::{ExecutionPlan, PlannedTarget, RoutingEngine};
 use uuid::Uuid;
@@ -29,22 +30,132 @@ use crate::circuit_breaker::CircuitBreakerRegistry;
 use crate::classifier::classify_error;
 use crate::retry::{evaluate_retry, is_safe_to_failover, RetryDecision};
 
-/// Stream wrapper holding an active [`ConnectionLease`] for the entire lifetime of an SSE stream.
-struct LeasedChunkStream {
-    inner: ChatChunkStream,
-    _lease: ConnectionLease,
+/// Metadata captured at stream start for zero-buffering async usage recording (`SRS §3.5 #6`).
+struct StreamUsageContext {
+    request_id: String,
+    project_id: Uuid,
+    api_key_id: Option<Uuid>,
+    requested_model: String,
+    provider_id: Uuid,
+    model_id: Uuid,
+    started_at: DateTime<Utc>,
+    start_instant: Instant,
 }
 
-impl Stream for LeasedChunkStream {
+/// Pass-through SSE stream wrapper holding an active [`ConnectionLease`] and emitting honest,
+/// non-blocking usage accounting upon completion, error, or mid-stream client cancellation.
+struct TrackedLeasedChunkStream {
+    inner: ChatChunkStream,
+    _lease: ConnectionLease,
+    usage_recorder: Option<Arc<dyn UsageRecorder>>,
+    context: StreamUsageContext,
+    observed_usage: Option<TokenUsage>,
+    recorded: bool,
+}
+
+impl TrackedLeasedChunkStream {
+    fn merge_usage(&mut self, incoming: TokenUsage) {
+        match &mut self.observed_usage {
+            Some(existing) => {
+                if incoming.prompt_tokens > 0 {
+                    existing.prompt_tokens = incoming.prompt_tokens;
+                }
+                if incoming.completion_tokens > 0 {
+                    existing.completion_tokens = incoming.completion_tokens;
+                }
+                existing.total_tokens = if incoming.total_tokens > 0 {
+                    incoming.total_tokens
+                } else {
+                    existing
+                        .prompt_tokens
+                        .saturating_add(existing.completion_tokens)
+                };
+            }
+            None => {
+                self.observed_usage = Some(incoming);
+            }
+        }
+    }
+
+    fn emit_usage(
+        &mut self,
+        status: RequestStatus,
+        error_code: Option<ErrorCode>,
+        stream_interrupted: bool,
+    ) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+
+        let Some(recorder) = self.usage_recorder.clone() else {
+            return;
+        };
+
+        let duration_ms = i64::try_from(self.context.start_instant.elapsed().as_millis()).ok();
+        let event = CompletedRequestEvent {
+            request_id: self.context.request_id.clone(),
+            project_id: self.context.project_id,
+            api_key_id: self.context.api_key_id,
+            requested_model: Some(self.context.requested_model.clone()),
+            selected_model_id: Some(self.context.model_id),
+            provider_id: Some(self.context.provider_id),
+            status,
+            error_code,
+            duration_ms,
+            started_at: self.context.started_at,
+            completed_at: Utc::now(),
+            token_usage: self.observed_usage.clone(),
+            provider_reported_cost: None,
+            stream_interrupted,
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                recorder.record_completed(event).await;
+            });
+        }
+    }
+}
+
+impl Stream for TrackedLeasedChunkStream {
     type Item = Result<ChatCompletionChunk, CoreError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
+        let this = self.as_mut().get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(usage) = chunk.usage.clone() {
+                    this.merge_usage(usage);
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                let code = err.error_code();
+                this.emit_usage(RequestStatus::Failed, Some(code), true);
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                this.emit_usage(RequestStatus::Succeeded, None, false);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for TrackedLeasedChunkStream {
+    fn drop(&mut self) {
+        if !self.recorded {
+            // Client dropped/cancelled SSE stream before EOF: mark honestly as Partial (`FR-USAGE-007`).
+            self.emit_usage(RequestStatus::Cancelled, None, true);
+        }
     }
 }
 
 /// Complete request execution pipeline combining deterministic routing, load balancing, safe retry,
-/// circuit breaker protection, and prompt/secret-free trace & failover logging.
+/// circuit breaker protection, prompt/secret-free trace & failover logging, and honest usage
+/// accounting (`AC-016`..`AC-022`, `AC-027`, `AC-028`).
 #[derive(Debug, Clone)]
 pub struct RoutedExecutionService {
     executor: Arc<dyn UpstreamExecutor>,
@@ -55,6 +166,7 @@ pub struct RoutedExecutionService {
     circuit_breaker: Arc<CircuitBreakerRegistry>,
     router: RoutingEngine,
     retry_policy: RetryPolicy,
+    usage_recorder: Option<Arc<dyn UsageRecorder>>,
 }
 
 impl RoutedExecutionService {
@@ -78,7 +190,16 @@ impl RoutedExecutionService {
             circuit_breaker,
             router: RoutingEngine,
             retry_policy,
+            usage_recorder: None,
         }
+    }
+
+    /// Attaches an asynchronous [`UsageRecorder`] without coupling `neuroute-failover` to concrete
+    /// storage or pricing logic (`SRS §3.5`).
+    #[must_use]
+    pub fn with_usage_recorder(mut self, recorder: Arc<dyn UsageRecorder>) -> Self {
+        self.usage_recorder = Some(recorder);
+        self
     }
 
     async fn resolve_plan(
@@ -93,7 +214,7 @@ impl RoutedExecutionService {
             Some(policy_ref) if !policy_ref.trim().is_empty() => {
                 let found = self
                     .routing_repo
-                    .find_active_policy(policy_ref)
+                    .find_active_policy(routing.project_id, policy_ref)
                     .await?
                     .ok_or_else(|| {
                         CoreError::InvalidRequest(format!(
@@ -149,6 +270,12 @@ impl RoutedExecutionService {
         }
     }
 
+    async fn record_completed_request(&self, event: CompletedRequestEvent) {
+        if let Some(recorder) = &self.usage_recorder {
+            recorder.record_completed(event).await;
+        }
+    }
+
     fn build_target_sequence(plan: ExecutionPlan) -> Vec<PlannedTarget> {
         let mut targets = Vec::with_capacity(1 + plan.fallbacks.len());
         targets.push(plan.primary);
@@ -159,8 +286,15 @@ impl RoutedExecutionService {
 
 #[async_trait]
 impl RoutingPolicyAdminService for RoutedExecutionService {
-    async fn list_policies(&self) -> Result<Vec<RoutingPolicyView>, CoreError> {
-        self.routing_repo.list_policies().await
+    async fn list_policies(
+        &self,
+        org_scope: Option<Uuid>,
+    ) -> Result<Vec<RoutingPolicyView>, CoreError> {
+        self.routing_repo.list_policies(org_scope).await
+    }
+
+    async fn get_policy(&self, id: Uuid) -> Result<Option<RoutingPolicyView>, CoreError> {
+        self.routing_repo.get_policy_by_id(id).await
     }
 
     async fn create_policy(
@@ -231,7 +365,36 @@ impl ChatGatewayService for RoutedExecutionService {
         request: ChatCompletionRequest,
         routing: RequestRoutingOptions,
     ) -> Result<RoutedChatResponse, CoreError> {
-        let plan = self.resolve_plan(request_id, &request, &routing).await?;
+        let started_at = Utc::now();
+        let req_start = Instant::now();
+        let project_id = routing.project_id.unwrap_or(DEFAULT_PROJECT_ID);
+        let api_key_id = routing.api_key_id;
+        let requested_model = request.model.trim().to_owned();
+
+        let plan = match self.resolve_plan(request_id, &request, &routing).await {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.record_completed_request(CompletedRequestEvent {
+                    request_id: request_id.as_str().to_owned(),
+                    project_id,
+                    api_key_id,
+                    requested_model: Some(requested_model),
+                    selected_model_id: None,
+                    provider_id: None,
+                    status: RequestStatus::Failed,
+                    error_code: Some(err.error_code()),
+                    duration_ms: i64::try_from(req_start.elapsed().as_millis()).ok(),
+                    started_at,
+                    completed_at: Utc::now(),
+                    token_usage: None,
+                    provider_reported_cost: None,
+                    stream_interrupted: false,
+                })
+                .await;
+                return Err(err);
+            }
+        };
+
         let has_side_effect_risk = request.has_side_effect_risk();
         let has_idempotency_key = routing
             .idempotency_key
@@ -240,12 +403,14 @@ impl ChatGatewayService for RoutedExecutionService {
 
         let targets = Self::build_target_sequence(plan);
         let mut last_error: Option<CoreError> = None;
+        let mut last_target_ids: Option<(Uuid, Uuid)> = None;
         let mut global_attempt: i32 = 0;
 
         for (target_idx, planned) in targets.iter().enumerate() {
             let next_target = targets.get(target_idx + 1);
             let provider_id = planned.target.model.provider_id;
             let model_id = planned.target.model.id;
+            last_target_ids = Some((provider_id, model_id));
 
             for local_attempt in 1..=self.retry_policy.max_attempts {
                 global_attempt += 1;
@@ -313,6 +478,23 @@ impl ChatGatewayService for RoutedExecutionService {
                     Ok(response) => {
                         self.circuit_breaker.record_success(provider_id);
                         self.latency_tracker.record_sample(provider_id, elapsed_ms);
+                        self.record_completed_request(CompletedRequestEvent {
+                            request_id: request_id.as_str().to_owned(),
+                            project_id,
+                            api_key_id,
+                            requested_model: Some(requested_model),
+                            selected_model_id: Some(model_id),
+                            provider_id: Some(provider_id),
+                            status: RequestStatus::Succeeded,
+                            error_code: None,
+                            duration_ms: i64::try_from(req_start.elapsed().as_millis()).ok(),
+                            started_at,
+                            completed_at: Utc::now(),
+                            token_usage: response.usage.clone(),
+                            provider_reported_cost: None,
+                            stream_interrupted: false,
+                        })
+                        .await;
                         return Ok(RoutedChatResponse {
                             response,
                             provider_slug: planned.target.model.provider_slug.clone(),
@@ -395,6 +577,24 @@ impl ChatGatewayService for RoutedExecutionService {
                                     occurred_at: Utc::now(),
                                 })
                                 .await;
+                                self.record_completed_request(CompletedRequestEvent {
+                                    request_id: request_id.as_str().to_owned(),
+                                    project_id,
+                                    api_key_id,
+                                    requested_model: Some(requested_model),
+                                    selected_model_id: Some(model_id),
+                                    provider_id: Some(provider_id),
+                                    status: RequestStatus::Failed,
+                                    error_code: Some(err.error_code()),
+                                    duration_ms: i64::try_from(req_start.elapsed().as_millis())
+                                        .ok(),
+                                    started_at,
+                                    completed_at: Utc::now(),
+                                    token_usage: None,
+                                    provider_reported_cost: None,
+                                    stream_interrupted: false,
+                                })
+                                .await;
                                 return Err(err);
                             }
                         }
@@ -403,9 +603,27 @@ impl ChatGatewayService for RoutedExecutionService {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
+        let final_err = last_error.unwrap_or_else(|| {
             CoreError::RoutingFailed("All eligible provider candidates failed.".to_owned())
-        }))
+        });
+        self.record_completed_request(CompletedRequestEvent {
+            request_id: request_id.as_str().to_owned(),
+            project_id,
+            api_key_id,
+            requested_model: Some(requested_model),
+            selected_model_id: last_target_ids.map(|(_, m)| m),
+            provider_id: last_target_ids.map(|(p, _)| p),
+            status: RequestStatus::Failed,
+            error_code: Some(final_err.error_code()),
+            duration_ms: i64::try_from(req_start.elapsed().as_millis()).ok(),
+            started_at,
+            completed_at: Utc::now(),
+            token_usage: None,
+            provider_reported_cost: None,
+            stream_interrupted: false,
+        })
+        .await;
+        Err(final_err)
     }
 
     async fn chat_completion_stream(
@@ -414,7 +632,36 @@ impl ChatGatewayService for RoutedExecutionService {
         request: ChatCompletionRequest,
         routing: RequestRoutingOptions,
     ) -> Result<RoutedChatStream, CoreError> {
-        let plan = self.resolve_plan(request_id, &request, &routing).await?;
+        let started_at = Utc::now();
+        let req_start = Instant::now();
+        let project_id = routing.project_id.unwrap_or(DEFAULT_PROJECT_ID);
+        let api_key_id = routing.api_key_id;
+        let requested_model = request.model.trim().to_owned();
+
+        let plan = match self.resolve_plan(request_id, &request, &routing).await {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.record_completed_request(CompletedRequestEvent {
+                    request_id: request_id.as_str().to_owned(),
+                    project_id,
+                    api_key_id,
+                    requested_model: Some(requested_model),
+                    selected_model_id: None,
+                    provider_id: None,
+                    status: RequestStatus::Failed,
+                    error_code: Some(err.error_code()),
+                    duration_ms: i64::try_from(req_start.elapsed().as_millis()).ok(),
+                    started_at,
+                    completed_at: Utc::now(),
+                    token_usage: None,
+                    provider_reported_cost: None,
+                    stream_interrupted: false,
+                })
+                .await;
+                return Err(err);
+            }
+        };
+
         let has_side_effect_risk = request.has_side_effect_risk();
         let has_idempotency_key = routing
             .idempotency_key
@@ -423,6 +670,7 @@ impl ChatGatewayService for RoutedExecutionService {
 
         let targets = Self::build_target_sequence(plan);
         let mut last_error: Option<CoreError> = None;
+        let mut last_target_ids: Option<(Uuid, Uuid)> = None;
         let mut global_attempt: i32 = 0;
 
         // Pre-stream safe retry & failover only; once the SSE stream opens, never retry mid-stream.
@@ -430,6 +678,7 @@ impl ChatGatewayService for RoutedExecutionService {
             let next_target = targets.get(target_idx + 1);
             let provider_id = planned.target.model.provider_id;
             let model_id = planned.target.model.id;
+            last_target_ids = Some((provider_id, model_id));
 
             for local_attempt in 1..=self.retry_policy.max_attempts {
                 global_attempt += 1;
@@ -477,12 +726,25 @@ impl ChatGatewayService for RoutedExecutionService {
                     Ok(stream) => {
                         self.circuit_breaker.record_success(provider_id);
                         self.latency_tracker.record_sample(provider_id, elapsed_ms);
-                        let leased_stream: ChatChunkStream = Box::pin(LeasedChunkStream {
+                        let tracked_stream: ChatChunkStream = Box::pin(TrackedLeasedChunkStream {
                             inner: stream,
                             _lease: lease,
+                            usage_recorder: self.usage_recorder.clone(),
+                            context: StreamUsageContext {
+                                request_id: request_id.as_str().to_owned(),
+                                project_id,
+                                api_key_id,
+                                requested_model,
+                                provider_id,
+                                model_id,
+                                started_at,
+                                start_instant: req_start,
+                            },
+                            observed_usage: None,
+                            recorded: false,
                         });
                         return Ok(RoutedChatStream {
-                            stream: leased_stream,
+                            stream: tracked_stream,
                             provider_slug: planned.target.model.provider_slug.clone(),
                             model_identifier: planned.target.model.model_identifier.clone(),
                             model_substituted: planned.model_substituted,
@@ -564,6 +826,24 @@ impl ChatGatewayService for RoutedExecutionService {
                                     occurred_at: Utc::now(),
                                 })
                                 .await;
+                                self.record_completed_request(CompletedRequestEvent {
+                                    request_id: request_id.as_str().to_owned(),
+                                    project_id,
+                                    api_key_id,
+                                    requested_model: Some(requested_model),
+                                    selected_model_id: Some(model_id),
+                                    provider_id: Some(provider_id),
+                                    status: RequestStatus::Failed,
+                                    error_code: Some(err.error_code()),
+                                    duration_ms: i64::try_from(req_start.elapsed().as_millis())
+                                        .ok(),
+                                    started_at,
+                                    completed_at: Utc::now(),
+                                    token_usage: None,
+                                    provider_reported_cost: None,
+                                    stream_interrupted: false,
+                                })
+                                .await;
                                 return Err(err);
                             }
                         }
@@ -572,8 +852,26 @@ impl ChatGatewayService for RoutedExecutionService {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
+        let final_err = last_error.unwrap_or_else(|| {
             CoreError::RoutingFailed("All eligible provider candidates failed.".to_owned())
-        }))
+        });
+        self.record_completed_request(CompletedRequestEvent {
+            request_id: request_id.as_str().to_owned(),
+            project_id,
+            api_key_id,
+            requested_model: Some(requested_model),
+            selected_model_id: last_target_ids.map(|(_, m)| m),
+            provider_id: last_target_ids.map(|(p, _)| p),
+            status: RequestStatus::Failed,
+            error_code: Some(final_err.error_code()),
+            duration_ms: i64::try_from(req_start.elapsed().as_millis()).ok(),
+            started_at,
+            completed_at: Utc::now(),
+            token_usage: None,
+            provider_reported_cost: None,
+            stream_interrupted: false,
+        })
+        .await;
+        Err(final_err)
     }
 }

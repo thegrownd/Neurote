@@ -115,6 +115,9 @@ fn row_to_policy_shell(
         id: row
             .try_get("id")
             .map_err(|e| map_db_err("read policy id", e))?,
+        organization_id: row
+            .try_get("organization_id")
+            .map_err(|e| map_db_err("read policy organization_id", e))?,
         project_id: row
             .try_get("project_id")
             .map_err(|e| map_db_err("read policy project_id", e))?,
@@ -285,9 +288,10 @@ impl RoutingPolicyRepository for DatabasePool {
     async fn get_policy_by_id(&self, id: Uuid) -> Result<Option<RoutingPolicyView>, CoreError> {
         let row = sqlx::query(
             r"
-            SELECT id, project_id, name, strategy, fallback_enabled, status, version, created_at, updated_at
-            FROM routing_policies
-            WHERE id = $1
+            SELECT rp.id, p.organization_id, rp.project_id, rp.name, rp.strategy, rp.fallback_enabled, rp.status, rp.version, rp.created_at, rp.updated_at
+            FROM routing_policies rp
+            INNER JOIN projects p ON p.id = rp.project_id
+            WHERE rp.id = $1
             ",
         )
         .bind(id)
@@ -302,14 +306,20 @@ impl RoutingPolicyRepository for DatabasePool {
         Ok(Some(row_to_policy_shell(&row, rules)?))
     }
 
-    async fn list_policies(&self) -> Result<Vec<RoutingPolicyView>, CoreError> {
+    async fn list_policies(
+        &self,
+        org_scope: Option<Uuid>,
+    ) -> Result<Vec<RoutingPolicyView>, CoreError> {
         let rows = sqlx::query(
             r"
-            SELECT id, project_id, name, strategy, fallback_enabled, status, version, created_at, updated_at
-            FROM routing_policies
-            ORDER BY created_at ASC, id ASC
+            SELECT rp.id, p.organization_id, rp.project_id, rp.name, rp.strategy, rp.fallback_enabled, rp.status, rp.version, rp.created_at, rp.updated_at
+            FROM routing_policies rp
+            INNER JOIN projects p ON p.id = rp.project_id
+            WHERE ($1::uuid IS NULL OR p.organization_id = $1)
+            ORDER BY rp.created_at ASC, rp.id ASC
             ",
         )
+        .bind(org_scope)
         .fetch_all(self.inner())
         .await
         .map_err(|e| map_db_err("list routing policies", e))?;
@@ -402,33 +412,42 @@ impl RoutingPolicyRepository for DatabasePool {
 
     async fn find_active_policy(
         &self,
+        project_scope: Option<Uuid>,
         policy_ref: &str,
     ) -> Result<Option<RoutingPolicyView>, CoreError> {
         let trimmed = policy_ref.trim();
         let row = if let Ok(uuid) = Uuid::parse_str(trimmed) {
             sqlx::query(
                 r"
-                SELECT id, project_id, name, strategy, fallback_enabled, status, version, created_at, updated_at
-                FROM routing_policies
-                WHERE id = $1 AND status = 'active'
+                SELECT rp.id, p.organization_id, rp.project_id, rp.name, rp.strategy, rp.fallback_enabled, rp.status, rp.version, rp.created_at, rp.updated_at
+                FROM routing_policies rp
+                INNER JOIN projects p ON p.id = rp.project_id
+                WHERE rp.id = $1
+                  AND rp.status = 'active'
+                  AND ($2::uuid IS NULL OR rp.project_id = $2)
                 LIMIT 1
                 ",
             )
             .bind(uuid)
+            .bind(project_scope)
             .fetch_optional(self.inner())
             .await
             .map_err(|e| map_db_err("find active routing policy by id", e))?
         } else {
             sqlx::query(
                 r"
-                SELECT id, project_id, name, strategy, fallback_enabled, status, version, created_at, updated_at
-                FROM routing_policies
-                WHERE LOWER(name) = LOWER($1) AND status = 'active'
-                ORDER BY updated_at DESC, id ASC
+                SELECT rp.id, p.organization_id, rp.project_id, rp.name, rp.strategy, rp.fallback_enabled, rp.status, rp.version, rp.created_at, rp.updated_at
+                FROM routing_policies rp
+                INNER JOIN projects p ON p.id = rp.project_id
+                WHERE LOWER(rp.name) = LOWER($1)
+                  AND rp.status = 'active'
+                  AND ($2::uuid IS NULL OR rp.project_id = $2)
+                ORDER BY rp.updated_at DESC, rp.id ASC
                 LIMIT 1
                 ",
             )
             .bind(trimmed)
+            .bind(project_scope)
             .fetch_optional(self.inner())
             .await
             .map_err(|e| map_db_err("find active routing policy by name", e))?

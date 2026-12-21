@@ -63,6 +63,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -187,6 +199,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "blake2"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+dependencies = [
+ "digest",
 ]
 
 [[package]]
@@ -1219,8 +1240,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "neuroute-auth"
+version = "0.4.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "chrono",
+ "getrandom 0.2.17",
+ "hex",
+ "neuroute-core",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "neuroute-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1235,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1249,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-failover"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1264,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-gateway"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1275,7 +1314,6 @@ dependencies = [
  "neuroute-core",
  "serde",
  "serde_json",
- "subtle",
  "tokio",
  "tower",
  "tower-http",
@@ -1285,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-load-balancer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "neuroute-core",
  "uuid",
@@ -1293,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-observability"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "neuroute-core",
  "thiserror",
@@ -1304,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-providers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1334,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-router"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "neuroute-core",
@@ -1346,12 +1384,14 @@ dependencies = [
 
 [[package]]
 name = "neuroute-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
+ "chrono",
  "dotenvy",
  "http",
  "http-body-util",
+ "neuroute-auth",
  "neuroute-config",
  "neuroute-core",
  "neuroute-failover",
@@ -1360,6 +1400,8 @@ dependencies = [
  "neuroute-observability",
  "neuroute-providers",
  "neuroute-storage",
+ "neuroute-usage",
+ "rust_decimal",
  "serde_json",
  "sqlx",
  "tokio",
@@ -1372,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "neuroute-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1384,6 +1426,19 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "neuroute-usage"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "neuroute-core",
+ "rust_decimal",
+ "serde_json",
+ "tracing",
  "uuid",
 ]
 
@@ -1500,6 +1555,17 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]

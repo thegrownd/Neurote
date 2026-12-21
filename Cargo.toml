@@ -10,11 +10,13 @@ members = [
     "crates/neuroute-load-balancer",
     "crates/neuroute-router",
     "crates/neuroute-failover",
+    "crates/neuroute-auth",
+    "crates/neuroute-usage",
     "crates/neuroute-gateway",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -41,6 +43,8 @@ neuroute-providers = { path = "crates/neuroute-providers" }
 neuroute-load-balancer = { path = "crates/neuroute-load-balancer" }
 neuroute-router = { path = "crates/neuroute-router" }
 neuroute-failover = { path = "crates/neuroute-failover" }
+neuroute-auth = { path = "crates/neuroute-auth" }
+neuroute-usage = { path = "crates/neuroute-usage" }
 neuroute-gateway = { path = "crates/neuroute-gateway" }
 
 # Async, HTTP & Streaming
@@ -67,6 +71,8 @@ dotenvy = "0.15"
 base64 = "0.22"
 hex = "0.4"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
+argon2 = "0.5"
+getrandom = "0.2"
 sha2 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"

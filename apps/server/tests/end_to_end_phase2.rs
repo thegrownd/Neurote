@@ -6,15 +6,17 @@ use std::time::Duration;
 use axum::body::Body;
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use neuroute_auth::{AuthService, AuthServiceConfig, RateLimiter};
 use neuroute_core::failover::{CircuitBreakerConfig, RetryPolicy};
 use neuroute_core::types::SecretString;
 use neuroute_failover::{CircuitBreakerRegistry, RoutedExecutionService};
-use neuroute_gateway::{build_router, GatewayState};
+use neuroute_gateway::{build_router, GatewaySecurityOptions, GatewayState};
 use neuroute_load_balancer::{LatencyTracker, LoadBalancer};
 use neuroute_providers::{
     MasterKeyRing, ProviderRegistry, ProviderRuntimeService, SsrfPolicy, UPSTREAM_REQUEST_ID_HEADER,
 };
 use neuroute_storage::{DatabasePool, PoolConfig};
+use neuroute_usage::UsageService;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
@@ -71,6 +73,21 @@ async fn end_to_end_provider_encryption_model_registry_and_streaming() {
     let key_ring = Arc::new(MasterKeyRing::from_bytes(&[99u8; 32], "v1").unwrap());
     let admin_token = "e2e-admin-bootstrap-token-99999";
 
+    let auth_svc = Arc::new(AuthService::new(
+        db.clone(),
+        db.clone(),
+        db.clone(),
+        Arc::new(RateLimiter::with_system_clock()),
+        AuthServiceConfig {
+            bootstrap_token: Some(SecretString::new(admin_token)),
+            allow_unauthenticated_dev_admin: false,
+            default_api_key_rpm: 120,
+            login_rate_limit_rpm: 20,
+            session_ttl_hours: 24,
+        },
+    ));
+    let usage_svc = Arc::new(UsageService::new(db.clone()));
+
     // Strict SSRF router check (blocks cloud metadata endpoint).
     let strict_svc = Arc::new(ProviderRuntimeService::new(
         db.clone(),
@@ -79,26 +96,34 @@ async fn end_to_end_provider_encryption_model_registry_and_streaming() {
         SsrfPolicy::strict(),
         Arc::new(ProviderRegistry::default_p0()),
     ));
-    let strict_routed = Arc::new(RoutedExecutionService::new(
-        strict_svc.clone(),
-        db.clone(),
-        db.clone(),
-        Arc::new(LoadBalancer::default()),
-        Arc::new(LatencyTracker::new()),
-        Arc::new(CircuitBreakerRegistry::with_system_clock(
-            CircuitBreakerConfig::default(),
-        )),
-        RetryPolicy::default(),
-    ));
+    let strict_routed = Arc::new(
+        RoutedExecutionService::new(
+            strict_svc.clone(),
+            db.clone(),
+            db.clone(),
+            Arc::new(LoadBalancer::default()),
+            Arc::new(LatencyTracker::new()),
+            Arc::new(CircuitBreakerRegistry::with_system_clock(
+                CircuitBreakerConfig::default(),
+            )),
+            RetryPolicy::default(),
+        )
+        .with_usage_recorder(usage_svc.clone()),
+    );
     let strict_app = build_router(
         GatewayState {
-            service_version: "0.3.0".to_owned(),
+            service_version: "0.4.0".to_owned(),
             readiness: db.clone(),
             providers: strict_svc.clone(),
             models: strict_svc,
             routing_policies: strict_routed.clone(),
             chat: strict_routed,
-            admin_bootstrap_token: Some(SecretString::new(admin_token)),
+            auth: auth_svc.clone(),
+            api_keys: auth_svc.clone(),
+            usage: usage_svc.clone(),
+            audit_logs: auth_svc.clone(),
+            identity: auth_svc.clone(),
+            security: GatewaySecurityOptions::default(),
         },
         2 * 1024 * 1024,
     );
@@ -162,26 +187,34 @@ async fn end_to_end_provider_encryption_model_registry_and_streaming() {
         SsrfPolicy::allow_loopback_for_tests(),
         Arc::new(ProviderRegistry::default_p0()),
     ));
-    let loopback_routed = Arc::new(RoutedExecutionService::new(
-        loopback_svc.clone(),
-        db.clone(),
-        db.clone(),
-        Arc::new(LoadBalancer::default()),
-        Arc::new(LatencyTracker::new()),
-        Arc::new(CircuitBreakerRegistry::with_system_clock(
-            CircuitBreakerConfig::default(),
-        )),
-        RetryPolicy::default(),
-    ));
+    let loopback_routed = Arc::new(
+        RoutedExecutionService::new(
+            loopback_svc.clone(),
+            db.clone(),
+            db.clone(),
+            Arc::new(LoadBalancer::default()),
+            Arc::new(LatencyTracker::new()),
+            Arc::new(CircuitBreakerRegistry::with_system_clock(
+                CircuitBreakerConfig::default(),
+            )),
+            RetryPolicy::default(),
+        )
+        .with_usage_recorder(usage_svc.clone()),
+    );
     let app = build_router(
         GatewayState {
-            service_version: "0.3.0".to_owned(),
+            service_version: "0.4.0".to_owned(),
             readiness: db.clone(),
             providers: loopback_svc.clone(),
             models: loopback_svc,
             routing_policies: loopback_routed.clone(),
             chat: loopback_routed,
-            admin_bootstrap_token: Some(SecretString::new(admin_token)),
+            auth: auth_svc.clone(),
+            api_keys: auth_svc.clone(),
+            usage: usage_svc,
+            audit_logs: auth_svc.clone(),
+            identity: auth_svc,
+            security: GatewaySecurityOptions::default(),
         },
         2 * 1024 * 1024,
     );

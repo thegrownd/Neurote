@@ -1,6 +1,10 @@
+pub mod api_keys;
+pub mod audit;
+pub mod auth;
 pub mod models;
 pub mod providers;
 pub mod routing;
+pub mod usage;
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -148,8 +152,8 @@ mod tests {
     #[test]
     fn embedded_migrator_contains_initial_core_migrations() {
         assert!(
-            MIGRATOR.migrations.len() >= 5,
-            "expected at least 5 embedded SQL migrations, found {}",
+            MIGRATOR.migrations.len() >= 6,
+            "expected at least 6 embedded SQL migrations, found {}",
             MIGRATOR.migrations.len()
         );
         assert_eq!(MIGRATOR.migrations[0].version, 1);
@@ -157,5 +161,6 @@ mod tests {
         assert_eq!(MIGRATOR.migrations[2].version, 3);
         assert_eq!(MIGRATOR.migrations[3].version, 4);
         assert_eq!(MIGRATOR.migrations[4].version, 5);
+        assert_eq!(MIGRATOR.migrations[5].version, 6);
     }
 }

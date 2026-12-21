@@ -16,7 +16,7 @@ mod tests {
     use neuroute_core::routing::{
         ExclusionReason, RequestRoutingOptions, RoutingCandidate, RoutingDecisionOutcome,
         RoutingPolicyRuleView, RoutingPolicyStatus, RoutingPolicyView, RoutingStrategy,
-        DEFAULT_PROJECT_ID,
+        DEFAULT_ORG_ID, DEFAULT_PROJECT_ID,
     };
     use neuroute_core::types::{CapabilityState, ProviderHealthStatus, RequestId};
     use neuroute_load_balancer::LoadBalancer;
@@ -105,6 +105,7 @@ mod tests {
         let now = Utc::now();
         RoutingPolicyView {
             id: Uuid::new_v4(),
+            organization_id: DEFAULT_ORG_ID,
             project_id: DEFAULT_PROJECT_ID,
             name: "test-policy".to_owned(),
             strategy,

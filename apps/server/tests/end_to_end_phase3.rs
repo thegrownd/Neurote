@@ -6,13 +6,15 @@ use std::time::Duration;
 use axum::body::Body;
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use neuroute_auth::{AuthService, AuthServiceConfig, RateLimiter};
 use neuroute_core::failover::{CircuitBreakerConfig, RetryPolicy};
 use neuroute_core::types::SecretString;
 use neuroute_failover::{CircuitBreakerRegistry, RoutedExecutionService};
-use neuroute_gateway::{build_router, GatewayState};
+use neuroute_gateway::{build_router, GatewaySecurityOptions, GatewayState};
 use neuroute_load_balancer::{LatencyTracker, LoadBalancer};
 use neuroute_providers::{MasterKeyRing, ProviderRegistry, ProviderRuntimeService, SsrfPolicy};
 use neuroute_storage::{DatabasePool, PoolConfig};
+use neuroute_usage::UsageService;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
@@ -86,30 +88,53 @@ async fn end_to_end_routing_failover_safe_retry_and_circuit_breaker() {
             success_threshold: 1,
         },
     ));
-    let routed_svc = Arc::new(RoutedExecutionService::new(
-        provider_svc.clone(),
+    let auth_svc = Arc::new(AuthService::new(
         db.clone(),
         db.clone(),
-        Arc::new(LoadBalancer::default()),
-        Arc::new(LatencyTracker::new()),
-        cb,
-        RetryPolicy {
-            max_attempts: 2,
-            initial_backoff_ms: 15,
-            max_backoff_ms: 50,
-            allow_unsafe_retry: false,
+        db.clone(),
+        Arc::new(RateLimiter::with_system_clock()),
+        AuthServiceConfig {
+            bootstrap_token: Some(SecretString::new(admin_token)),
+            allow_unauthenticated_dev_admin: false,
+            default_api_key_rpm: 120,
+            login_rate_limit_rpm: 20,
+            session_ttl_hours: 24,
         },
     ));
+    let usage_svc = Arc::new(UsageService::new(db.clone()));
+
+    let routed_svc = Arc::new(
+        RoutedExecutionService::new(
+            provider_svc.clone(),
+            db.clone(),
+            db.clone(),
+            Arc::new(LoadBalancer::default()),
+            Arc::new(LatencyTracker::new()),
+            cb,
+            RetryPolicy {
+                max_attempts: 2,
+                initial_backoff_ms: 15,
+                max_backoff_ms: 50,
+                allow_unsafe_retry: false,
+            },
+        )
+        .with_usage_recorder(usage_svc.clone()),
+    );
 
     let app = build_router(
         GatewayState {
-            service_version: "0.3.0".to_owned(),
+            service_version: "0.4.0".to_owned(),
             readiness: db.clone(),
             providers: provider_svc.clone(),
             models: provider_svc,
             routing_policies: routed_svc.clone(),
             chat: routed_svc,
-            admin_bootstrap_token: Some(SecretString::new(admin_token)),
+            auth: auth_svc.clone(),
+            api_keys: auth_svc.clone(),
+            usage: usage_svc,
+            audit_logs: auth_svc.clone(),
+            identity: auth_svc,
+            security: GatewaySecurityOptions::default(),
         },
         2 * 1024 * 1024,
     );

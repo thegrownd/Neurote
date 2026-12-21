@@ -2,15 +2,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use neuroute_auth::{AuthService, AuthServiceConfig, RateLimiter};
 use neuroute_config::AppConfig;
 use neuroute_core::failover::{CircuitBreakerConfig, RetryPolicy};
+use neuroute_core::types::Environment;
 use neuroute_failover::{CircuitBreakerRegistry, RoutedExecutionService};
-use neuroute_gateway::{build_router, GatewayState};
+use neuroute_gateway::{build_router, GatewaySecurityOptions, GatewayState};
 use neuroute_load_balancer::{LatencyTracker, LoadBalancer};
 use neuroute_observability::redaction::redact_url_credentials;
 use neuroute_observability::{init_tracing, TracingConfig};
 use neuroute_providers::{MasterKeyRing, ProviderRegistry, ProviderRuntimeService, SsrfPolicy};
 use neuroute_storage::{DatabasePool, PoolConfig};
+use neuroute_usage::UsageService;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -69,6 +72,9 @@ async fn run() -> Result<(), String> {
         ssrf_allow_http = config.security.ssrf_allow_http,
         ssrf_allow_private_networks = config.security.ssrf_allow_private_networks,
         admin_bootstrap_guard = config.security.admin_bootstrap_token.is_some(),
+        require_api_key = config.security.require_api_key,
+        rate_limit_default_rpm = config.security.rate_limit_default_rpm,
+        login_rate_limit_rpm = config.security.login_rate_limit_rpm,
         retry_max_attempts = config.failover.max_attempts,
         cb_failure_threshold = config.failover.cb_failure_threshold,
         "starting NEUROUTE server"
@@ -108,6 +114,24 @@ async fn run() -> Result<(), String> {
         Arc::new(ProviderRegistry::default_p0()),
     ));
 
+    let usage_service = Arc::new(UsageService::new(db_pool.clone()));
+
+    let rate_limiter = Arc::new(RateLimiter::with_system_clock());
+    let auth_service = Arc::new(AuthService::new(
+        db_pool.clone(),
+        db_pool.clone(),
+        db_pool.clone(),
+        rate_limiter,
+        AuthServiceConfig {
+            bootstrap_token: config.security.admin_bootstrap_token.clone(),
+            allow_unauthenticated_dev_admin: config.env == Environment::Development
+                && config.security.admin_bootstrap_token.is_none(),
+            default_api_key_rpm: config.security.rate_limit_default_rpm,
+            login_rate_limit_rpm: config.security.login_rate_limit_rpm,
+            session_ttl_hours: config.security.session_ttl_hours,
+        },
+    ));
+
     let load_balancer = Arc::new(LoadBalancer::new(config.failover.provider_max_concurrency));
     let latency_tracker = Arc::new(LatencyTracker::new());
     let circuit_breaker = Arc::new(CircuitBreakerRegistry::with_system_clock(
@@ -125,15 +149,18 @@ async fn run() -> Result<(), String> {
         allow_unsafe_retry: config.failover.allow_unsafe_retry,
     };
 
-    let routed_service = Arc::new(RoutedExecutionService::new(
-        provider_service.clone(),
-        db_pool.clone(),
-        db_pool.clone(),
-        load_balancer,
-        latency_tracker,
-        circuit_breaker,
-        retry_policy,
-    ));
+    let routed_service = Arc::new(
+        RoutedExecutionService::new(
+            provider_service.clone(),
+            db_pool.clone(),
+            db_pool.clone(),
+            load_balancer,
+            latency_tracker,
+            circuit_breaker,
+            retry_policy,
+        )
+        .with_usage_recorder(usage_service.clone()),
+    );
 
     let state = GatewayState {
         service_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -142,7 +169,15 @@ async fn run() -> Result<(), String> {
         models: provider_service,
         routing_policies: routed_service.clone(),
         chat: routed_service,
-        admin_bootstrap_token: config.security.admin_bootstrap_token.clone(),
+        auth: auth_service.clone(),
+        api_keys: auth_service.clone(),
+        usage: usage_service,
+        audit_logs: auth_service.clone(),
+        identity: auth_service,
+        security: GatewaySecurityOptions {
+            require_api_key: config.security.require_api_key,
+            session_cookie_secure: config.security.session_cookie_secure,
+        },
     };
 
     let router = build_router(state, config.server.request_body_limit_bytes);
