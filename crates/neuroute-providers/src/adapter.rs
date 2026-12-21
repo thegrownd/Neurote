@@ -12,6 +12,7 @@ use neuroute_core::provider::{
     ConnectionTestResult, DiscoveredModel, ProviderCallContext, ProviderType,
 };
 use neuroute_core::types::ProviderHealthStatus;
+use neuroute_observability::redaction::redact_sensitive_text;
 use reqwest::Client;
 use serde_json::Value;
 use uuid::Uuid;
@@ -97,7 +98,7 @@ pub fn join_endpoint(base_url: &str, path: &str) -> String {
     format!("{base}/{suffix}")
 }
 
-/// Extracts a safe, bounded human-readable error message from a provider JSON error body.
+/// Extracts a safe, redacted, bounded human-readable error message from a provider JSON error body.
 #[must_use]
 pub fn extract_safe_error_summary(body: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(body).ok()?;
@@ -109,7 +110,8 @@ pub fn extract_safe_error_summary(body: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let bounded: String = trimmed.chars().take(240).collect();
+    let sanitized = redact_sensitive_text(trimmed);
+    let bounded: String = sanitized.chars().take(360).collect();
     Some(bounded)
 }
 
@@ -173,11 +175,17 @@ pub fn map_upstream_http_status(provider_label: &str, status: StatusCode, body: 
                 format!("Upstream provider '{provider_label}' rejected the request payload.")
             }))
         }
-        401 => CoreError::Unauthorized(format!(
-            "Upstream provider '{provider_label}' rejected credentials."
+        401 => CoreError::Unauthorized(detail.map_or_else(
+            || format!("Upstream provider '{provider_label}' rejected credentials."),
+            |msg| format!("Upstream provider '{provider_label}' rejected credentials: {msg}"),
         )),
-        403 => CoreError::Forbidden(format!(
-            "Upstream provider '{provider_label}' denied access to the requested resource."
+        402 => CoreError::Forbidden(detail.map_or_else(
+            || format!("Upstream provider '{provider_label}' reported insufficient balance or billing required (HTTP 402)."),
+            |msg| format!("Upstream provider '{provider_label}' billing/balance error (HTTP 402): {msg}"),
+        )),
+        403 => CoreError::Forbidden(detail.map_or_else(
+            || format!("Upstream provider '{provider_label}' denied access to the requested resource."),
+            |msg| format!("Upstream provider '{provider_label}' denied access: {msg}"),
         )),
         404 => CoreError::ModelNotFound(detail.unwrap_or_else(|| {
             format!("Requested model or endpoint was not found on provider '{provider_label}'.")
@@ -189,12 +197,23 @@ pub fn map_upstream_http_status(provider_label: &str, status: StatusCode, body: 
         429 => CoreError::RateLimited(detail.unwrap_or_else(|| {
             format!("Upstream provider '{provider_label}' rate limit exceeded.")
         })),
-        500 | 502 | 503 | 529 => CoreError::ProviderUnavailable(format!(
-            "Upstream provider '{provider_label}' is currently unavailable ({}).",
-            status.as_u16()
+        500 | 502 | 503 | 529 => CoreError::ProviderUnavailable(detail.map_or_else(
+            || {
+                format!(
+                    "Upstream provider '{provider_label}' is currently unavailable ({}).",
+                    status.as_u16()
+                )
+            },
+            |msg| {
+                format!(
+                    "Upstream provider '{provider_label}' is currently unavailable ({}): {msg}",
+                    status.as_u16()
+                )
+            },
         )),
-        code => CoreError::UpstreamError(format!(
-            "Upstream provider '{provider_label}' returned HTTP {code}."
+        code => CoreError::UpstreamError(detail.map_or_else(
+            || format!("Upstream provider '{provider_label}' returned HTTP {code}."),
+            |msg| format!("Upstream provider '{provider_label}' returned HTTP {code}: {msg}"),
         )),
     }
 }
@@ -254,5 +273,29 @@ pub async fn build_connection_test_result(
                 checked_at,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_http_402_billing_error_to_forbidden_with_upstream_detail() {
+        let body = r#"{"error":{"message":"Insufficient Balance"}}"#;
+        let err = map_upstream_http_status("openai_compatible", StatusCode::PAYMENT_REQUIRED, body);
+        assert_eq!(err.error_code(), ErrorCode::Forbidden);
+        assert!(err.to_string().contains("Insufficient Balance"));
+        assert!(err.to_string().contains("402"));
+    }
+
+    #[test]
+    fn maps_http_404_model_deprecation_preserving_replacement_guidance_and_redacting_secrets() {
+        let body = r#"{"error":{"message":"This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite. Key AIzaSySecretToken1234567890"}}"#;
+        let err = map_upstream_http_status("gemini", StatusCode::NOT_FOUND, body);
+        assert_eq!(err.error_code(), ErrorCode::ModelNotFound);
+        let msg = err.to_string();
+        assert!(msg.contains("gemini-3.5-flash-lite"));
+        assert!(!msg.contains("AIzaSySecretToken1234567890"));
     }
 }

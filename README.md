@@ -11,7 +11,7 @@ Self-hosted AI Model Router, Native Desktop App & Local AI Agent built in Rust: 
 
 <p>
   <a href="https://github.com/thegrownd/Neurote/releases/latest">
-    <img src="https://img.shields.io/badge/RELEASE-v1.2.1-E05D44?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.1" />
+    <img src="https://img.shields.io/badge/RELEASE-v1.2.2-E05D44?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.2" />
   </a>
   <a href="https://github.com/thegrownd/Neurote/releases">
     <img src="https://img.shields.io/github/downloads/thegrownd/Neurote/total?style=for-the-badge&label=DOWNLOADS&color=007EC6" alt="Downloads" />
@@ -37,11 +37,11 @@ Self-hosted AI Model Router, Native Desktop App & Local AI Agent built in Rust: 
 </p>
 
 <p>
-  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.1_x64-setup.exe"><strong>Download NEUROUTE Setup (.exe)</strong></a>
+  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.2_x64-setup.exe"><strong>Download NEUROUTE Setup (.exe)</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.1_x64_en-US.msi">Download MSI</a>
+  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.2_x64_en-US.msi">Download MSI</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.2.1-windows-x86_64.exe">Download Local Agent CLI</a>
+  <a href="https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.2.2-windows-x86_64.exe">Download Local Agent CLI</a>
   &nbsp;&middot;&nbsp;
   <a href="https://github.com/thegrownd/Neurote/releases">All Releases</a>
   &nbsp;&middot;&nbsp;
@@ -66,12 +66,12 @@ Cocok untuk pengguna biasa maupun developer yang ingin langsung pakai tanpa repo
 
 | Package | Platform | Format | Size | Direct GitHub Download |
 | :--- | :--- | :--- | :---: | :--- |
-| **NEUROUTE Desktop Setup** *(Recommended)* | Windows 10 / 11 x64 | `.exe` (NSIS) | ~5.86 MB | [Download `NEUROUTE_1.2.1_x64-setup.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.1_x64-setup.exe) |
-| **NEUROUTE Desktop MSI** | Windows 10 / 11 x64 | `.msi` (WiX) | ~8.86 MB | [Download `NEUROUTE_1.2.1_x64_en-US.msi`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.1_x64_en-US.msi) |
-| **NEUROUTE Local AI Agent CLI** | Windows x64 | `.exe` (Portable) | ~5.49 MB | [Download `neuroute-cli-v1.2.1-windows-x86_64.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.2.1-windows-x86_64.exe) |
-| **NEUROUTE Server + CLI + Dashboard** | Linux / Windows | `.tar.gz` / `.zip` | — | [Browse All Release Artifacts (`v1.2.1`)](https://github.com/thegrownd/Neurote/releases/latest) |
+| **NEUROUTE Desktop Setup** *(Recommended)* | Windows 10 / 11 x64 | `.exe` (NSIS) | ~5.88 MB | [Download `NEUROUTE_1.2.2_x64-setup.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.2_x64-setup.exe) |
+| **NEUROUTE Desktop MSI** | Windows 10 / 11 x64 | `.msi` (WiX) | ~8.90 MB | [Download `NEUROUTE_1.2.2_x64_en-US.msi`](https://github.com/thegrownd/Neurote/releases/latest/download/NEUROUTE_1.2.2_x64_en-US.msi) |
+| **NEUROUTE Local AI Agent CLI** | Windows x64 | `.exe` (Portable) | ~5.49 MB | [Download `neuroute-cli-v1.2.2-windows-x86_64.exe`](https://github.com/thegrownd/Neurote/releases/latest/download/neuroute-cli-v1.2.2-windows-x86_64.exe) |
+| **NEUROUTE Server + CLI + Dashboard** | Linux / Windows | `.tar.gz` / `.zip` | — | [Browse All Release Artifacts (`v1.2.2`)](https://github.com/thegrownd/Neurote/releases/latest) |
 
-> **Cara pakai Desktop dalam 3 langkah:** Install `NEUROUTE_1.2.1_x64-setup.exe` → klik **"Mulai Cepat (Masuk Langsung)"** → tempel API Key AI Anda di menu **Pasang AI** (OpenAI, Claude, Gemini Free Tier, Groq, DeepSeek, Ollama) → langsung pakai di **Chat AI** atau hubungkan ke Cursor / VS Code!
+> **Cara pakai Desktop dalam 3 langkah:** Install `NEUROUTE_1.2.2_x64-setup.exe` → klik **"Mulai Cepat (Masuk Langsung)"** → tempel API Key AI Anda di menu **Pasang AI** (OpenAI, Claude, Gemini Free Tier, Groq, DeepSeek, Ollama) → langsung pakai di **Chat AI** atau hubungkan ke Cursor / VS Code!
 
 ### 2. Self-Hosted Server (1-Click Launcher atau Docker Compose)
 
@@ -154,7 +154,8 @@ Pengukuran jujur dan dapat direproduksi (Intel Core i5-7200U 2C/4T, 11.9 GB RAM,
 
 | Version | Milestone | Highlights |
 | :---: | :--- | :--- |
-| **`v1.2.1`** *(Latest)* | **Desktop Self-Healing Boot & Splash Reliability Fix** | Automatic repair of incomplete local PostgreSQL runtime/pgdata extractions, zero-race-condition `BootState` Tauri IPC splash screen, working active Retry & Open Log Folder actions |
+| **`v1.2.2`** *(Latest)* | **Gemini Active Model Presets, Upstream Error Fidelity & Interactive Model Picker** | Updated Google Gemini presets (`gemini-3.5-flash-lite`, `gemini-flash-latest`), honest upstream error display (including HTTP `402` balance & `404` deprecation), searchable model picker in *Pasang AI*, and auto-synced streaming toggle in *Chat AI* |
+| **`v1.2.1`** | **Desktop Self-Healing Boot & Splash Reliability Fix** | Automatic repair of incomplete local PostgreSQL runtime/pgdata extractions, zero-race-condition `BootState` Tauri IPC splash screen, working active Retry & Open Log Folder actions |
 | **`v1.2.0`** | **Native Desktop App, Simple Mode & Local AI Agent (`RFC-001`)** | Tauri v2 Windows `.exe`/`.msi` installers, Managed Local PostgreSQL 16, Mode Sederhana + Tema Gelap/Terang, plus `crates/neuroute-agent` & `apps/cli` (`neuroute-cli`) |
 | **`v1.1.0`** | **Soft-Code & Plug-and-Play Experience** | 1-click launcher `NEUROUTE.bat`, Single-Port App Mode, First-Run Setup Wizard, 1-click Provider Presets, Auto-Discover Models, Visual Routing Builder, Built-in Playground, Hot-Reload Runtime Settings |
 | **`v1.0.0`** | **Stable Release (`AC-001`–`AC-054`)** | Frozen `/v1` API contract, 12-crate Rust Modular Monolith, 4 P0 provider adapters, deterministic routing/failover, Virtual API keys, RBAC, Admin Dashboard, Prometheus/OTel, graceful shutdown, backup/restore |
@@ -177,7 +178,7 @@ Lihat riwayat lengkap di [CHANGELOG.md](CHANGELOG.md).
 | Security Architecture & Checklist | [docs/security/SECURITY.md](docs/security/SECURITY.md) |
 | Developer Setup & Testing Guide | [docs/development/DEVELOPMENT.md](docs/development/DEVELOPMENT.md) |
 | Honest Benchmark Report | [benchmarks/BENCHMARK_REPORT.md](benchmarks/BENCHMARK_REPORT.md) |
-| Release Notes & Changelog | [docs/release/RELEASE_NOTES_v1.2.1.md](docs/release/RELEASE_NOTES_v1.2.1.md) & [CHANGELOG.md](CHANGELOG.md) |
+| Release Notes & Changelog | [docs/release/RELEASE_NOTES_v1.2.2.md](docs/release/RELEASE_NOTES_v1.2.2.md) & [CHANGELOG.md](CHANGELOG.md) |
 | Full Traceability Matrix (`AC-001`–`054`) | [docs/release/TRACEABILITY_MATRIX.md](docs/release/TRACEABILITY_MATRIX.md) |
 | Contributing Guide | [CONTRIBUTING.md](CONTRIBUTING.md) |
 

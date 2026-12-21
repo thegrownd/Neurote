@@ -10,8 +10,10 @@ import {
   EyeOff,
   Plug,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   batchRegisterModels,
@@ -21,6 +23,7 @@ import {
   listModels,
   listProviders,
   testProviderConnection,
+  updateModel,
   type RegisterModelPayload,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
@@ -33,7 +36,11 @@ import {
   type ModelPreset,
   type ProviderPreset,
 } from "@/lib/presets";
-import type { ConnectionTestResponse } from "@/lib/schemas";
+import type {
+  ConnectionTestResponse,
+  DiscoveredModelView,
+  ProviderView,
+} from "@/lib/schemas";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -54,6 +61,30 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+
+const SPECIALTY_MODEL_PATTERN =
+  /(tts|image|nano-banana|lyria|robotics|transcribe|computer-use|embedding|whisper|dall-e|audio|moderation)/i;
+
+function rankDiscoveredModels(
+  models: DiscoveredModelView[],
+): DiscoveredModelView[] {
+  return [...models].sort((a, b) => {
+    const score = (m: DiscoveredModelView): number => {
+      let s = 0;
+      const preset = lookupModelPreset(m.model_identifier);
+      if (preset && !preset.display_name.includes("(Legacy)")) s -= 100;
+      if (m.model_identifier.includes("latest")) s -= 50;
+      if (/(flash|chat|pro|sonnet|gpt-4|llama|deepseek|mistral)/i.test(m.model_identifier)) {
+        s -= 20;
+      }
+      if (SPECIALTY_MODEL_PATTERN.test(m.model_identifier)) s += 80;
+      if (m.already_registered) s += 15;
+      return s;
+    };
+    const diff = score(a) - score(b);
+    return diff !== 0 ? diff : a.model_identifier.localeCompare(b.model_identifier);
+  });
+}
 
 export function SimpleConnectAiPage() {
   const { hasPermission } = useAuth();
@@ -78,11 +109,21 @@ export function SimpleConnectAiPage() {
   const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [testMap, setTestMap] = useState<Record<string, ConnectionTestResponse>>(
     {},
   );
   const [discoverBusyId, setDiscoverBusyId] = useState<string | null>(null);
+  const [discoverTarget, setDiscoverTarget] = useState<ProviderView | null>(
+    null,
+  );
+  const [discoveredModels, setDiscoveredModels] = useState<
+    DiscoveredModelView[]
+  >([]);
+  const [discoverSelectedIds, setDiscoverSelectedIds] = useState<string[]>([]);
+  const [discoverQuery, setDiscoverQuery] = useState("");
+  const [disablingModelId, setDisablingModelId] = useState<string | null>(null);
 
   const presetModelsForSelected = useMemo<ModelPreset[]>(() => {
     if (!selectedPreset) return [];
@@ -94,6 +135,16 @@ export function SimpleConnectAiPage() {
     );
   }, [selectedPreset]);
 
+  const filteredDiscovered = useMemo(() => {
+    const q = discoverQuery.trim().toLowerCase();
+    if (!q) return discoveredModels;
+    return discoveredModels.filter(
+      (m) =>
+        m.model_identifier.toLowerCase().includes(q) ||
+        m.display_name.toLowerCase().includes(q),
+    );
+  }, [discoveredModels, discoverQuery]);
+
   const openPresetModal = (preset: ProviderPreset) => {
     setSelectedPreset(preset);
     setApiKey("");
@@ -102,9 +153,10 @@ export function SimpleConnectAiPage() {
     setModalError(null);
     const recommended = MODEL_PRESET_CATALOG.filter(
       (m) =>
-        m.provider_hint === preset.id ||
-        (preset.provider_type !== "openai_compatible" &&
-          m.provider_type === preset.provider_type),
+        (m.provider_hint === preset.id ||
+          (preset.provider_type !== "openai_compatible" &&
+            m.provider_type === preset.provider_type)) &&
+        !m.display_name.includes("(Legacy)"),
     ).map((m) => m.model_identifier);
     setSelectedModelIds(recommended.slice(0, 3));
   };
@@ -137,7 +189,6 @@ export function SimpleConnectAiPage() {
         api_key: selectedPreset.requires_api_key ? apiKey.trim() : undefined,
       });
 
-      // Automatically test connection
       let latencyText = "";
       try {
         const probe = await testProviderConnection(created.id);
@@ -149,7 +200,6 @@ export function SimpleConnectAiPage() {
         // Provider still saved; user can re-test anytime
       }
 
-      // Automatically register checked preset models in one go!
       let addedCount = 0;
       const payloads: RegisterModelPayload[] = presetModelsForSelected
         .filter((m) => selectedModelIds.includes(m.model_identifier))
@@ -181,7 +231,10 @@ export function SimpleConnectAiPage() {
     onSuccess: async ({ created, addedCount, latencyText }) => {
       await queryClient.invalidateQueries({ queryKey: ["admin", "providers"] });
       await queryClient.invalidateQueries({ queryKey: ["admin", "models"] });
-      await queryClient.invalidateQueries({ queryKey: ["admin", "monitoring"] });
+      await queryClient.invalidateQueries({
+        queryKey: ["admin", "monitoring"],
+      });
+      setPageError(null);
       setSuccessMsg(
         `Berhasil! ${created.name} terpasang${latencyText}${
           addedCount > 0 ? ` dengan ${addedCount} model siap pakai.` : "."
@@ -212,22 +265,65 @@ export function SimpleConnectAiPage() {
     },
   });
 
-  const handleAutoDiscoverAndImport = async (providerId: string) => {
-    setDiscoverBusyId(providerId);
+  const handleDisableModel = async (modelId: string, modelName: string) => {
+    setDisablingModelId(modelId);
+    setPageError(null);
+    try {
+      await updateModel(modelId, { status: "disabled" });
+      await queryClient.invalidateQueries({ queryKey: ["admin", "models"] });
+      setSuccessMsg(`Model "${modelName}" dinonaktifkan dari daftar aktif.`);
+    } catch (err) {
+      const f = toFriendlyError(err);
+      setPageError(`${f.title}: ${f.message}`);
+    } finally {
+      setDisablingModelId(null);
+    }
+  };
+
+  const handleOpenDiscoverDialog = async (prov: ProviderView) => {
+    setDiscoverBusyId(prov.id);
+    setPageError(null);
     setSuccessMsg(null);
     try {
-      const res = await discoverProviderModels(providerId);
-      const unregistered = res.models
-        .filter((m) => !m.already_registered)
-        .slice(0, 10);
-      if (unregistered.length === 0) {
-        setSuccessMsg("Semua model dari penyedia ini sudah terdaftar.");
-        return;
-      }
-      const payloads: RegisterModelPayload[] = unregistered.map((item) => {
+      const res = await discoverProviderModels(prov.id);
+      const ranked = rankDiscoveredModels(res.models);
+      setDiscoveredModels(ranked);
+      setDiscoverTarget(prov);
+      setDiscoverQuery("");
+      // Pre-select up to 3 top recommended unregistered chat models
+      const suggested = ranked
+        .filter(
+          (m) =>
+            !m.already_registered &&
+            !SPECIALTY_MODEL_PATTERN.test(m.model_identifier),
+        )
+        .slice(0, 3)
+        .map((m) => m.model_identifier);
+      setDiscoverSelectedIds(suggested);
+    } catch (err) {
+      const f = toFriendlyError(err);
+      setPageError(
+        f.suggestion ? `${f.title}: ${f.message} (${f.suggestion})` : `${f.title}: ${f.message}`,
+      );
+    } finally {
+      setDiscoverBusyId(null);
+    }
+  };
+
+  const importDiscoveredMutation = useMutation({
+    mutationFn: async () => {
+      if (!discoverTarget) return 0;
+      const chosen = discoveredModels.filter(
+        (m) =>
+          !m.already_registered &&
+          discoverSelectedIds.includes(m.model_identifier),
+      );
+      if (chosen.length === 0) return 0;
+
+      const payloads: RegisterModelPayload[] = chosen.map((item) => {
         const preset = lookupModelPreset(item.model_identifier);
         return {
-          provider_id: providerId,
+          provider_id: discoverTarget.id,
           model_identifier: item.model_identifier,
           display_name: preset?.display_name ?? item.display_name,
           context_window: item.context_window ?? preset?.context_window,
@@ -250,21 +346,35 @@ export function SimpleConnectAiPage() {
               : undefined,
         };
       });
+
       const batch = await batchRegisterModels(payloads, true);
+      return batch.created.length;
+    },
+    onSuccess: async (createdCount) => {
       await queryClient.invalidateQueries({ queryKey: ["admin", "models"] });
+      setDiscoverTarget(null);
+      setDiscoveredModels([]);
+      setDiscoverSelectedIds([]);
       setSuccessMsg(
-        `Berhasil menemukan & memasang ${batch.created.length} model baru otomatis!`,
+        createdCount > 0
+          ? `Berhasil memasang ${createdCount} model baru! Anda bisa langsung mencobanya di Chat AI.`
+          : "Tidak ada model baru yang ditambahkan.",
       );
-    } catch (err) {
+    },
+    onError: (err) => {
       const f = toFriendlyError(err);
-      setModalError(f.message);
-    } finally {
-      setDiscoverBusyId(null);
-    }
-  };
+      setPageError(`${f.title}: ${f.message}`);
+    },
+  });
 
   const togglePresetModel = (id: string) => {
     setSelectedModelIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const toggleDiscoveredModel = (id: string) => {
+    setDiscoverSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
     );
   };
@@ -275,9 +385,17 @@ export function SimpleConnectAiPage() {
         <h1 className="text-2xl font-bold tracking-tight">Pasang Layanan AI</h1>
         <p className="text-sm text-muted-foreground">
           Klik penyedia AI di bawah, tempel API Key Anda, dan NEUROUTE otomatis
-          menyiapkan koneksi serta model populernya sekaligus.
+          menyiapkan koneksi serta model aktif terbarunya sekaligus.
         </p>
       </div>
+
+      {pageError && (
+        <Alert variant="destructive">
+          <AlertCircle className="h-4 w-4" />
+          <AlertTitle>Kendala Koneksi / Model</AlertTitle>
+          <AlertDescription>{pageError}</AlertDescription>
+        </Alert>
+      )}
 
       {successMsg && (
         <Alert variant="success">
@@ -336,16 +454,29 @@ export function SimpleConnectAiPage() {
                     <div className="flex flex-wrap gap-1.5">
                       {provModels.length === 0 ? (
                         <span className="text-xs text-muted-foreground">
-                          Belum ada model aktif — klik Cari Model Otomatis.
+                          Belum ada model aktif — klik Cari Model Lain.
                         </span>
                       ) : (
                         provModels.map((m) => (
                           <Badge
                             key={m.id}
                             variant="secondary"
-                            className="text-[11px]"
+                            className="inline-flex items-center gap-1 pr-1.5 text-[11px]"
                           >
-                            {m.display_name}
+                            <span>{m.display_name}</span>
+                            {canWrite && (
+                              <button
+                                type="button"
+                                title={`Nonaktifkan ${m.display_name}`}
+                                disabled={disablingModelId === m.id}
+                                onClick={() =>
+                                  void handleDisableModel(m.id, m.display_name)
+                                }
+                                className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-destructive/20 hover:text-destructive"
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                            )}
                           </Badge>
                         ))
                       )}
@@ -375,9 +506,7 @@ export function SimpleConnectAiPage() {
                             variant="outline"
                             className="h-7 text-xs"
                             disabled={discoverBusyId === prov.id}
-                            onClick={() =>
-                              void handleAutoDiscoverAndImport(prov.id)
-                            }
+                            onClick={() => void handleOpenDiscoverDialog(prov)}
                           >
                             <RefreshCw
                               className={`h-3.5 w-3.5 ${
@@ -447,6 +576,125 @@ export function SimpleConnectAiPage() {
         </div>
       )}
 
+      {/* Interactive Model Picker Dialog ("Cari Model Lain") */}
+      <Dialog
+        open={discoverTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDiscoverTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <RefreshCw className="h-4 w-4 text-primary" />
+              Pilih Model Aktif dari {discoverTarget?.name}
+            </DialogTitle>
+            <DialogDescription>
+              Ditemukan {discoveredModels.length} model langsung dari server{" "}
+              {discoverTarget?.name}. Centang model chat yang ingin dipasang
+              (model populer &amp; terbaru ditempatkan paling atas).
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3">
+            <div className="relative">
+              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+              <Input
+                value={discoverQuery}
+                onChange={(e) => setDiscoverQuery(e.target.value)}
+                placeholder="Cari model (misal: flash, 3.5, pro, latest)..."
+                className="pl-9 text-xs"
+              />
+            </div>
+
+            <div className="max-h-72 space-y-1 overflow-y-auto rounded-lg border border-border/70 bg-muted/20 p-2">
+              {filteredDiscovered.length === 0 ? (
+                <p className="py-6 text-center text-xs text-muted-foreground">
+                  Tidak ada model yang cocok dengan pencarian Anda.
+                </p>
+              ) : (
+                filteredDiscovered.map((item) => {
+                  const checked = discoverSelectedIds.includes(
+                    item.model_identifier,
+                  );
+                  const isRecommended =
+                    Boolean(lookupModelPreset(item.model_identifier)) &&
+                    !lookupModelPreset(
+                      item.model_identifier,
+                    )?.display_name.includes("(Legacy)");
+                  return (
+                    <label
+                      key={item.model_identifier}
+                      className={`flex items-center justify-between gap-2 rounded px-2.5 py-2 text-xs ${
+                        item.already_registered
+                          ? "cursor-default opacity-60"
+                          : "cursor-pointer hover:bg-muted/60"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          disabled={item.already_registered}
+                          checked={item.already_registered || checked}
+                          onChange={() =>
+                            toggleDiscoveredModel(item.model_identifier)
+                          }
+                          className="h-3.5 w-3.5 accent-primary"
+                        />
+                        <div>
+                          <div className="flex items-center gap-1.5 font-medium">
+                            <span>{item.display_name}</span>
+                            {isRecommended && (
+                              <Badge
+                                variant="secondary"
+                                className="px-1.5 py-0 text-[9px]"
+                              >
+                                Disarankan
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="font-mono text-[10px] text-muted-foreground">
+                            {item.model_identifier}
+                          </div>
+                        </div>
+                      </div>
+                      {item.already_registered && (
+                        <Badge variant="outline" className="text-[10px]">
+                          Sudah Terpasang
+                        </Badge>
+                      )}
+                    </label>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDiscoverTarget(null)}
+            >
+              Batal
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                discoverSelectedIds.length === 0 ||
+                importDiscoveredMutation.isPending
+              }
+              onClick={() => importDiscoveredMutation.mutate()}
+            >
+              <Sparkles className="h-4 w-4" />
+              {importDiscoveredMutation.isPending
+                ? "Memasang..."
+                : `Pasang ${discoverSelectedIds.length} Model Terpilih`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* 1-Step Connect + Auto-Import Modal */}
       <Dialog
         open={selectedPreset !== null}
@@ -460,9 +708,7 @@ export function SimpleConnectAiPage() {
               <Sparkles className="h-4 w-4 text-primary" />
               Pasang {selectedPreset?.label}
             </DialogTitle>
-            <DialogDescription>
-              {selectedPreset?.docs_hint}
-            </DialogDescription>
+            <DialogDescription>{selectedPreset?.docs_hint}</DialogDescription>
           </DialogHeader>
 
           {selectedPreset && (
@@ -517,7 +763,10 @@ export function SimpleConnectAiPage() {
                 </div>
               ) : (
                 <div className="space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
-                  <Label htmlFor="simple-base-url" className="text-xs font-semibold">
+                  <Label
+                    htmlFor="simple-base-url"
+                    className="text-xs font-semibold"
+                  >
                     Alamat Server Lokal (Tanpa API Key)
                   </Label>
                   <Input
@@ -547,7 +796,7 @@ export function SimpleConnectAiPage() {
                   <Label className="text-xs font-semibold">
                     Model Populer yang Langsung Diaktifkan
                   </Label>
-                  <div className="space-y-1.5 rounded-lg border border-border/70 bg-muted/20 p-2.5">
+                  <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-border/70 bg-muted/20 p-2.5">
                     {presetModelsForSelected.map((m) => (
                       <label
                         key={m.model_identifier}

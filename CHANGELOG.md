@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.2] - 2026-12-21 — Gemini Active Presets, Honest Upstream Errors & Interactive Model Picker
+
+### Fixed & Improved
+- **Updated Google Gemini Presets (`apps/dashboard/src/lib/presets.ts`)**: Replaced retired default presets (`gemini-2.5-flash` / `2.0-flash`) with current active & evergreen Google AI Studio models (`gemini-3.5-flash-lite`, `gemini-flash-latest`, `gemini-3.5-flash`, `gemini-flash-lite-latest`, `gemini-pro-latest`) and updated API key hints for both `AIza...` and `AQ....` keys.
+- **Honest Upstream Error Fidelity (`crates/neuroute-providers/src/adapter.rs`, `apps/dashboard/src/lib/friendly-errors.ts`)**:
+  - Preserved redacted upstream error details (`360`-char limit) across HTTP `401`, `402`, `403`, `404`, `5xx`, and other error statuses.
+  - Mapped HTTP `402 Payment Required` (e.g. DeepSeek *Insufficient Balance*) to `CoreError::Forbidden` so empty account balances report clearly without falsely tripping circuit breakers.
+  - Fixed `toFriendlyError()` so upstream `MODEL_NOT_FOUND` (e.g. retired model replacement guidance) displays the actual provider message under *"Model Tidak Tersedia di Penyedia AI"* instead of a misleading *"Model AI Belum Terpasang"*.
+- **Interactive Model Picker & Playground Streaming Sync (`SimpleConnectAiPage.tsx`, `PlaygroundPage.tsx`)**: Upgraded **"Cari Model Lain"** to a searchable checklist prioritizing standard chat models over specialty TTS/image previews, added 1-click disable (`×`) on active model chips, and automatically disabled the Streaming SSE toggle in Chat AI when a discovered custom model does not declare `streaming = Supported` (`FR-MOD-002`).
+
+---
+
 ## [1.2.1] - 2026-12-21 — NEUROUTE Desktop Boot Self-Healing & Splash Fix
 
 ### Fixed

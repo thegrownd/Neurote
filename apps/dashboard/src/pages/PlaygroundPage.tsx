@@ -16,11 +16,12 @@ import {
   executePlaygroundChat,
   fetchRuntimeSettings,
   listModels,
+  listProviders,
   listRoutingPolicies,
   type PlaygroundResponseMeta,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
-import { toFriendlyError } from "@/lib/friendly-errors";
+import { toFriendlyError, type FriendlyError } from "@/lib/friendly-errors";
 import { IntegrationSnippets } from "@/components/IntegrationSnippets";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -56,6 +57,12 @@ export function PlaygroundPage() {
   const { hasPermission } = useAuth();
   const canUse = hasPermission("playground:use");
 
+  const { data: providers = [], isSuccess: providersLoaded } = useQuery({
+    queryKey: ["admin", "providers"],
+    queryFn: listProviders,
+    enabled: hasPermission("providers:read"),
+  });
+
   const { data: models = [] } = useQuery({
     queryKey: ["admin", "models"],
     queryFn: listModels,
@@ -74,9 +81,18 @@ export function PlaygroundPage() {
     enabled: hasPermission("settings:read"),
   });
 
+  const activeProviderIds = useMemo(
+    () => new Set(providers.filter((p) => p.status === "active").map((p) => p.id)),
+    [providers],
+  );
   const enabledModels = useMemo(
-    () => models.filter((m) => m.status === "enabled"),
-    [models],
+    () =>
+      models.filter(
+        (m) =>
+          m.status === "enabled" &&
+          (!providersLoaded || activeProviderIds.has(m.provider_id)),
+      ),
+    [models, providersLoaded, activeProviderIds],
   );
   const uniqueModelIds = useMemo(
     () => Array.from(new Set(enabledModels.map((m) => m.model_identifier))),
@@ -96,7 +112,7 @@ export function PlaygroundPage() {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [promptInput, setPromptInput] = useState("");
   const [isSending, setIsSending] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorInfo, setErrorInfo] = useState<FriendlyError | null>(null);
   const [lastMeta, setLastMeta] = useState<PlaygroundResponseMeta | null>(null);
   const [snippetOpen, setSnippetOpen] = useState(false);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
@@ -104,10 +120,19 @@ export function PlaygroundPage() {
   const abortRef = useRef<AbortController | null>(null);
 
   const activeModel = selectedModel || uniqueModelIds[0] || "";
+  const activeModelSupportsStreaming = useMemo(() => {
+    if (!activeModel) return true;
+    const matches = enabledModels.filter(
+      (m) => m.model_identifier === activeModel,
+    );
+    if (matches.length === 0) return false;
+    return matches.some((m) => m.capabilities.streaming === "supported");
+  }, [activeModel, enabledModels]);
+  const effectiveStream = streamEnabled && activeModelSupportsStreaming;
 
   const handleSend = async (event?: React.FormEvent) => {
     event?.preventDefault();
-    setErrorMsg(null);
+    setErrorInfo(null);
 
     const text = promptInput.trim();
     if (!text || !activeModel || isSending) return;
@@ -154,7 +179,7 @@ export function PlaygroundPage() {
           temperature: Number.isFinite(parsedTemp) ? parsedTemp : undefined,
           max_tokens:
             Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : undefined,
-          stream: streamEnabled,
+          stream: effectiveStream,
           routing_policy: selectedPolicy || undefined,
           allow_fallback: allowFallback,
         },
@@ -192,12 +217,12 @@ export function PlaygroundPage() {
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        setErrorMsg("Streaming dibatalkan oleh pengguna.");
+        setErrorInfo({
+          title: "Dibatalkan",
+          message: "Streaming dibatalkan oleh pengguna.",
+        });
       } else {
-        const f = toFriendlyError(err);
-        setErrorMsg(
-          f.suggestion ? `${f.title}: ${f.message} (${f.suggestion})` : `${f.title}: ${f.message}`,
-        );
+        setErrorInfo(toFriendlyError(err));
       }
       setTurns((prev) =>
         prev.filter((item) => item.id !== assistantId || item.content.length > 0),
@@ -254,7 +279,7 @@ export function PlaygroundPage() {
             onClick={() => {
               setTurns([]);
               setLastMeta(null);
-              setErrorMsg(null);
+              setErrorInfo(null);
             }}
             disabled={turns.length === 0 || isSending}
           >
@@ -320,11 +345,23 @@ export function PlaygroundPage() {
           </CardHeader>
 
           <CardContent className="flex flex-1 flex-col gap-4 pt-4">
-            {errorMsg && (
+            {errorInfo && (
               <Alert variant="destructive">
                 <AlertCircle className="h-4 w-4" />
-                <AlertTitle>Permintaan Gagal</AlertTitle>
-                <AlertDescription>{errorMsg}</AlertDescription>
+                <AlertTitle>{errorInfo.title}</AlertTitle>
+                <AlertDescription className="space-y-1.5">
+                  <p>{errorInfo.message}</p>
+                  {errorInfo.suggestion && (
+                    <p className="text-xs opacity-90">{errorInfo.suggestion}</p>
+                  )}
+                  {(errorInfo.technicalCode || errorInfo.requestId) && (
+                    <p className="font-mono text-[10px] opacity-75">
+                      {[errorInfo.technicalCode, errorInfo.requestId]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  )}
+                </AlertDescription>
               </Alert>
             )}
 
@@ -532,11 +569,14 @@ export function PlaygroundPage() {
                 <div>
                   <Label className="text-xs">Streaming SSE</Label>
                   <p className="text-[11px] text-muted-foreground">
-                    Model harus memiliki capability streaming = Supported.
+                    {activeModelSupportsStreaming
+                      ? "Model harus memiliki capability streaming = Supported."
+                      : "Model ini belum mendeklarasikan streaming = Supported; otomatis memakai mode non-streaming."}
                   </p>
                 </div>
                 <Switch
-                  checked={streamEnabled}
+                  checked={effectiveStream}
+                  disabled={!activeModelSupportsStreaming}
                   onCheckedChange={setStreamEnabled}
                 />
               </div>

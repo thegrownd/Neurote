@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ApiRequestError } from "./api";
 import { toFriendlyError } from "./friendly-errors";
+import { MODEL_PRESET_CATALOG } from "./presets";
 
-describe("v1.2.0 Friendly Indonesian Error Mapper", () => {
-  it("translates technical gateway error codes into clear everyday Indonesian guidance", () => {
+describe("v1.2.2 Friendly Indonesian Error Mapper & Active Presets", () => {
+  it("translates technical gateway error codes while preserving real upstream details", () => {
     const authErr = toFriendlyError(
       new ApiRequestError({
         status: 401,
@@ -13,6 +14,7 @@ describe("v1.2.0 Friendly Indonesian Error Mapper", () => {
       }),
     );
     expect(authErr.title).toContain("Ditolak");
+    expect(authErr.message).toContain("Upstream rejected key");
     expect(authErr.suggestion).toBeTruthy();
     expect(authErr.technicalCode).toBe("UNAUTHORIZED");
     expect(authErr.requestId).toBe("req_123");
@@ -25,6 +27,7 @@ describe("v1.2.0 Friendly Indonesian Error Mapper", () => {
       }),
     );
     expect(rateErr.title).toContain("Terlalu Banyak");
+    expect(rateErr.message).toContain("Too many requests");
 
     const routingErr = toFriendlyError(
       new ApiRequestError({
@@ -34,6 +37,54 @@ describe("v1.2.0 Friendly Indonesian Error Mapper", () => {
       }),
     );
     expect(routingErr.suggestion).toContain("Pasang AI");
+  });
+
+  it("distinguishes upstream Gemini model retirement from local unregistered models", () => {
+    const retiredErr = toFriendlyError(
+      new ApiRequestError({
+        status: 404,
+        code: "MODEL_NOT_FOUND",
+        message:
+          "This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite.",
+        requestId: "req_gem_404",
+      }),
+    );
+    expect(retiredErr.title).toBe("Model Tidak Tersedia di Penyedia AI");
+    expect(retiredErr.message).toContain("gemini-3.5-flash-lite");
+    expect(retiredErr.suggestion).toContain("Cari Model Lain");
+
+    const localMissing = toFriendlyError(
+      new ApiRequestError({
+        status: 404,
+        code: "MODEL_NOT_FOUND",
+        message: "Model 'unknown-model' was not found.",
+      }),
+    );
+    expect(localMissing.title).toBe("Model AI Belum Terpasang");
+    expect(localMissing.message).toContain("unknown-model");
+  });
+
+  it("recognizes provider billing / insufficient balance errors clearly", () => {
+    const balanceErr = toFriendlyError(
+      new ApiRequestError({
+        status: 403,
+        code: "FORBIDDEN",
+        message:
+          "Upstream provider 'openai_compatible' billing/balance error (HTTP 402): Insufficient Balance",
+      }),
+    );
+    expect(balanceErr.title).toContain("Saldo");
+    expect(balanceErr.message).toContain("Insufficient Balance");
+  });
+
+  it("recommends current active Gemini models ahead of legacy 2.5 models", () => {
+    const geminiPresets = MODEL_PRESET_CATALOG.filter(
+      (m) => m.provider_hint === "gemini",
+    );
+    const defaultTop3 = geminiPresets.slice(0, 3).map((m) => m.model_identifier);
+    expect(defaultTop3).toContain("gemini-3.5-flash-lite");
+    expect(defaultTop3).toContain("gemini-flash-latest");
+    expect(defaultTop3).not.toContain("gemini-2.5-flash");
   });
 
   it("handles local network fetch failures warmly", () => {
