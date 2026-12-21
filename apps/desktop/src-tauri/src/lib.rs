@@ -6,15 +6,47 @@ pub mod runtime;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use neuroute_observability::redaction::redact_sensitive_text;
+use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 use tokio::sync::Mutex;
 
 use crate::runtime::{start_desktop_engine, DesktopEngineHandle};
+
+const BOOT_LOG_FILE_NAME: &str = "desktop-boot.log";
+
+/// Live startup snapshot shared between the Rust boot task and `splash/index.html` via Tauri IPC.
+/// Guarantees zero race conditions when errors or fast completions happen before WebView2 finishes
+/// evaluating the splash page script.
+#[derive(Debug, Clone, Serialize)]
+pub struct BootState {
+    pub phase: String,
+    pub pct: u8,
+    pub status: String,
+    pub hint: String,
+    pub error: Option<String>,
+    pub gateway_url: Option<String>,
+    pub log_path: String,
+}
+
+impl BootState {
+    fn initial(data_dir: &Path) -> Self {
+        Self {
+            phase: "booting".to_owned(),
+            pct: 10,
+            status: "Menyiapkan mesin NEUROUTE Desktop...".to_owned(),
+            hint: "Pada pembukaan pertama kali, NEUROUTE menyiapkan mesin database lokal otomatis (~35 MB, sekali saja).".to_owned(),
+            error: None,
+            gateway_url: None,
+            log_path: data_dir.join(BOOT_LOG_FILE_NAME).display().to_string(),
+        }
+    }
+}
 
 fn append_boot_log(data_dir: &Path, level: &str, message: &str) {
     let _ = std::fs::create_dir_all(data_dir);
@@ -26,7 +58,7 @@ fn append_boot_log(data_dir: &Path, level: &str, message: &str) {
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(data_dir.join("desktop-boot.log"))
+        .open(data_dir.join(BOOT_LOG_FILE_NAME))
     {
         let _ = file.write_all(line.as_bytes());
     }
@@ -35,7 +67,39 @@ fn append_boot_log(data_dir: &Path, level: &str, message: &str) {
 struct ManagedEngineState {
     handle: Mutex<Option<Arc<DesktopEngineHandle>>>,
     gateway_url: std::sync::RwLock<String>,
+    boot_state: std::sync::RwLock<BootState>,
+    boot_in_progress: AtomicBool,
     data_dir: PathBuf,
+}
+
+#[tauri::command]
+fn get_boot_state(state: tauri::State<'_, ManagedEngineState>) -> BootState {
+    state
+        .boot_state
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[tauri::command]
+fn retry_boot(app: AppHandle) -> bool {
+    let state = app.state::<ManagedEngineState>();
+    let can_retry = {
+        let current = state
+            .boot_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.phase == "error"
+    };
+    if !can_retry {
+        return false;
+    }
+    spawn_boot_sequence(app)
+}
+
+#[tauri::command]
+fn open_boot_folder(state: tauri::State<'_, ManagedEngineState>) {
+    open_folder_in_os(&state.data_dir);
 }
 
 fn resolve_dashboard_dist_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -69,7 +133,20 @@ fn resolve_dashboard_dist_dir(app: &AppHandle) -> Result<PathBuf, String> {
     )
 }
 
-fn send_splash_progress(app: &AppHandle, pct: u8, status: &str, hint: &str) {
+fn record_and_push_progress(app: &AppHandle, pct: u8, status: &str, hint: &str) {
+    let state = app.state::<ManagedEngineState>();
+    append_boot_log(&state.data_dir, "INFO", &format!("Boot {pct}%: {status}"));
+    {
+        let mut guard = state
+            .boot_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.phase = "booting".to_owned();
+        guard.pct = pct;
+        guard.status = status.to_owned();
+        guard.hint = hint.to_owned();
+        guard.error = None;
+    }
     if let Some(win) = app.get_webview_window("main") {
         let status_json = serde_json::to_string(status).unwrap_or_else(|_| "\"...\"".to_owned());
         let hint_json = serde_json::to_string(hint).unwrap_or_else(|_| "\"\"".to_owned());
@@ -80,12 +157,116 @@ fn send_splash_progress(app: &AppHandle, pct: u8, status: &str, hint: &str) {
     }
 }
 
-fn send_splash_error(app: &AppHandle, message: &str) {
+fn record_and_push_error(app: &AppHandle, message: &str) {
+    let sanitized = redact_sensitive_text(message);
+    let state = app.state::<ManagedEngineState>();
+    append_boot_log(&state.data_dir, "ERROR", &sanitized);
+    {
+        let mut guard = state
+            .boot_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.phase = "error".to_owned();
+        guard.status = "Gagal memulai mesin lokal NEUROUTE".to_owned();
+        guard.error = Some(sanitized.clone());
+    }
     if let Some(win) = app.get_webview_window("main") {
-        let msg_json = serde_json::to_string(message).unwrap_or_else(|_| "\"Error\"".to_owned());
+        let msg_json = serde_json::to_string(&sanitized).unwrap_or_else(|_| "\"Error\"".to_owned());
         let js = format!("if (window.__neurouteBootError) window.__neurouteBootError({msg_json});");
         let _ = win.eval(&js);
     }
+}
+
+fn spawn_boot_sequence(app_handle: AppHandle) -> bool {
+    let state = app_handle.state::<ManagedEngineState>();
+    if state
+        .boot_in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    let data_dir = state.data_dir.clone();
+    {
+        let mut guard = state
+            .boot_state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = BootState::initial(&data_dir);
+    }
+
+    tauri::async_runtime::spawn(async move {
+        append_boot_log(
+            &data_dir,
+            "INFO",
+            &format!("Starting NEUROUTE Desktop v{}", env!("CARGO_PKG_VERSION")),
+        );
+
+        let dashboard_dir = match resolve_dashboard_dist_dir(&app_handle) {
+            Ok(dir) => dir,
+            Err(msg) => {
+                record_and_push_error(&app_handle, &msg);
+                app_handle
+                    .state::<ManagedEngineState>()
+                    .boot_in_progress
+                    .store(false, Ordering::SeqCst);
+                return;
+            }
+        };
+
+        let progress_app = app_handle.clone();
+        match start_desktop_engine(
+            app_handle.clone(),
+            data_dir.clone(),
+            dashboard_dir,
+            move |pct, status, hint| {
+                record_and_push_progress(&progress_app, pct, status, hint);
+            },
+        )
+        .await
+        {
+            Ok(engine) => {
+                let url = engine.gateway_url.clone();
+                append_boot_log(&data_dir, "INFO", &format!("Desktop engine ready at {url}"));
+                let state = app_handle.state::<ManagedEngineState>();
+                {
+                    let mut url_guard = state
+                        .gateway_url
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *url_guard = url.clone();
+                }
+                {
+                    let mut boot_guard = state
+                        .boot_state
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    boot_guard.phase = "ready".to_owned();
+                    boot_guard.pct = 100;
+                    boot_guard.status = "NEUROUTE siap digunakan!".to_owned();
+                    boot_guard.error = None;
+                    boot_guard.gateway_url = Some(url.clone());
+                }
+                *state.handle.lock().await = Some(Arc::new(engine));
+                state.boot_in_progress.store(false, Ordering::SeqCst);
+
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    if let Ok(parsed) = url::Url::parse(&url) {
+                        let _ = win.navigate(parsed);
+                    }
+                }
+            }
+            Err(err_msg) => {
+                record_and_push_error(&app_handle, &err_msg);
+                app_handle
+                    .state::<ManagedEngineState>()
+                    .boot_in_progress
+                    .store(false, Ordering::SeqCst);
+            }
+        }
+    });
+
+    true
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -215,82 +396,28 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .invoke_handler(tauri::generate_handler![
+            get_boot_state,
+            retry_boot,
+            open_boot_folder
+        ])
         .setup(|app| {
             let app_handle = app.handle().clone();
             let data_dir = app_handle.path().app_local_data_dir().map_err(|e| {
                 std::io::Error::other(format!("Gagal menemukan folder data OS: {e}"))
             })?;
 
+            let initial_boot = BootState::initial(&data_dir);
             app.manage(ManagedEngineState {
                 handle: Mutex::new(None),
                 gateway_url: std::sync::RwLock::new("http://127.0.0.1:8080".to_owned()),
-                data_dir: data_dir.clone(),
+                boot_state: std::sync::RwLock::new(initial_boot),
+                boot_in_progress: AtomicBool::new(false),
+                data_dir,
             });
 
             build_system_tray(&app_handle)?;
-
-            let boot_handle = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                append_boot_log(
-                    &data_dir,
-                    "INFO",
-                    &format!("Starting NEUROUTE Desktop v{}", env!("CARGO_PKG_VERSION")),
-                );
-                let dashboard_dir = match resolve_dashboard_dist_dir(&boot_handle) {
-                    Ok(dir) => dir,
-                    Err(msg) => {
-                        append_boot_log(&data_dir, "ERROR", &msg);
-                        send_splash_error(&boot_handle, &msg);
-                        return;
-                    }
-                };
-
-                let progress_app = boot_handle.clone();
-                let progress_log_dir = data_dir.clone();
-                match start_desktop_engine(
-                    boot_handle.clone(),
-                    data_dir.clone(),
-                    dashboard_dir,
-                    move |pct, status, hint| {
-                        append_boot_log(
-                            &progress_log_dir,
-                            "INFO",
-                            &format!("Boot {pct}%: {status}"),
-                        );
-                        send_splash_progress(&progress_app, pct, status, hint);
-                    },
-                )
-                .await
-                {
-                    Ok(engine) => {
-                        let url = engine.gateway_url.clone();
-                        append_boot_log(
-                            &data_dir,
-                            "INFO",
-                            &format!("Desktop engine ready at {url}"),
-                        );
-                        let state = boot_handle.state::<ManagedEngineState>();
-                        {
-                            let mut url_guard = state
-                                .gateway_url
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            *url_guard = url.clone();
-                        }
-                        *state.handle.lock().await = Some(Arc::new(engine));
-
-                        if let Some(win) = boot_handle.get_webview_window("main") {
-                            if let Ok(parsed) = url::Url::parse(&url) {
-                                let _ = win.navigate(parsed);
-                            }
-                        }
-                    }
-                    Err(err_msg) => {
-                        append_boot_log(&data_dir, "ERROR", &err_msg);
-                        send_splash_error(&boot_handle, &err_msg);
-                    }
-                }
-            });
+            let _ = spawn_boot_sequence(app_handle);
 
             Ok(())
         })
@@ -311,7 +438,16 @@ pub fn run() {
                     }
                 };
 
-                if should_minimize {
+                // If boot failed (engine never started), close cleanly instead of hiding a broken splash window.
+                let is_error_phase = app
+                    .state::<ManagedEngineState>()
+                    .boot_state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .phase
+                    == "error";
+
+                if should_minimize && !is_error_phase {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {

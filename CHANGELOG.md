@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.1] - 2026-12-21 — NEUROUTE Desktop Boot Self-Healing & Splash Fix
+
+### Fixed
+- **Self-Healing Managed Local PostgreSQL (`apps/desktop/src-tauri/src/postgres.rs`)**: Added strict completeness verification (`initdb.exe`, `pg_ctl.exe`, `postgres.exe`, `psql.exe`, `share/postgres.bki`) before calling `postgresql_embedded::setup()`. Incomplete or interrupted `pg-runtime/16.6.0` extractions (and partial empty `pgdata` folders without `PG_VERSION` or `postgresql.conf`) are now cleaned up and re-downloaded automatically instead of failing with `os error 2` — while strictly preserving valid initialized databases.
+- **Eliminated Splash Screen WebView2 Race Condition (`apps/desktop/src-tauri/src/lib.rs`, `apps/desktop/splash/index.html`)**: Introduced shared `BootState` synchronized via Tauri IPC (`get_boot_state`, `retry_boot`, `open_boot_folder`) alongside push updates so fast startup errors or completions never freeze the splash screen at 18%. Wired **Coba Lagi** to genuinely re-run the Rust boot pipeline and added a 1-click **Buka Folder Log** button.
+
+---
+
 ## [Unreleased] — Local AI Agent CLI (`RFC-001`)
 
 ### Added

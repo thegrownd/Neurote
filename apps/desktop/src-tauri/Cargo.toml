@@ -1,6 +1,6 @@
 [package]
 name = "neuroute-desktop"
-version = "1.2.0"
+version = "1.2.1"
 description = "NEUROUTE Desktop — Native Intelligent AI Model Router & Gateway"
 edition = "2021"
 rust-version = "1.85"

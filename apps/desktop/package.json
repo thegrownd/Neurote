@@ -1,7 +1,7 @@
 {
   "name": "@neuroute/desktop",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "NEUROUTE Desktop — Native Tauri v2 Intelligent AI Model Router & Gateway",
   "scripts": {
     "build:ui": "npm --prefix ../dashboard run build",
