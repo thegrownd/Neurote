@@ -80,6 +80,7 @@ mod tests {
                         ..ModelCapabilities::default()
                     },
                     status: ModelStatus::Enabled,
+                    active_pricing: None,
                     created_at: now,
                     updated_at: now,
                 },

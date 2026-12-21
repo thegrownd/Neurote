@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -6,9 +7,9 @@ use neuroute_core::audit::{AuditLogEntry, AuditLogFilter, AuditLogRepository, Au
 use neuroute_core::auth::{
     ApiKeyFilter, ApiKeyRepository, ApiKeyView, AuthPrincipal, AuthRepository, AuthScheme,
     AuthenticatedApiKey, CreateApiKeyCommand, CreateOrganizationCommand, CreateProjectCommand,
-    CreateUserCommand, CreatedApiKey, LoginCommand, LoginResult, OrganizationMemberView,
-    OrganizationView, Permission, ProjectView, RateLimitDecision, Role,
-    UpsertOrganizationMemberCommand, UserView,
+    CreateUserCommand, CreatedApiKey, FirstRunSetupCommand, LoginCommand, LoginResult,
+    OrganizationMemberView, OrganizationView, Permission, ProjectView, RateLimitDecision, Role,
+    SetupStatus, UpsertOrganizationMemberCommand, UserView,
 };
 use neuroute_core::error::CoreError;
 use neuroute_core::routing::DEFAULT_PROJECT_ID;
@@ -47,6 +48,8 @@ pub struct AuthService {
     audit_repo: Arc<dyn AuditLogRepository>,
     rate_limiter: Arc<RateLimiter>,
     config: AuthServiceConfig,
+    live_default_api_key_rpm: Arc<AtomicU32>,
+    live_login_rate_limit_rpm: Arc<AtomicU32>,
 }
 
 impl AuthService {
@@ -58,13 +61,26 @@ impl AuthService {
         rate_limiter: Arc<RateLimiter>,
         config: AuthServiceConfig,
     ) -> Self {
+        let live_default_api_key_rpm = Arc::new(AtomicU32::new(config.default_api_key_rpm.max(1)));
+        let live_login_rate_limit_rpm =
+            Arc::new(AtomicU32::new(config.login_rate_limit_rpm.max(1)));
         Self {
             auth_repo,
             api_key_repo,
             audit_repo,
             rate_limiter,
             config,
+            live_default_api_key_rpm,
+            live_login_rate_limit_rpm,
         }
+    }
+
+    /// Hot-reloads default API key and login RPM limits live without restarting (`v1.1.0`).
+    pub fn update_rate_limits(&self, default_api_key_rpm: u32, login_rate_limit_rpm: u32) {
+        self.live_default_api_key_rpm
+            .store(default_api_key_rpm.max(1), Ordering::Release);
+        self.live_login_rate_limit_rpm
+            .store(login_rate_limit_rpm.max(1), Ordering::Release);
     }
 
     async fn resolve_session_principal(
@@ -145,9 +161,38 @@ impl AuthService {
             project_id: None,
             api_key_id: None,
             session_id: Some(session.id),
+            csrf_token: (scheme == AuthScheme::SessionCookie).then_some(session.csrf_token),
             scopes: vec![],
             ip_address,
         })
+    }
+
+    /// Idempotently seeds an initial `SystemAdmin` account at server startup if not already
+    /// present in PostgreSQL (never logs plaintext password; `NFR-SEC-010`).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if password hashing or database persistence fails.
+    pub async fn ensure_bootstrap_admin(
+        &self,
+        email: &str,
+        password: &SecretString,
+    ) -> Result<bool, CoreError> {
+        let normalized = email.trim().to_ascii_lowercase();
+        if self
+            .auth_repo
+            .find_user_by_email(&normalized)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let pw_hash = hash_password(password.expose_secret())?;
+        let user_id = Uuid::new_v4();
+        let _ = self
+            .auth_repo
+            .create_user(user_id, &normalized, &pw_hash, "System Administrator", true)
+            .await?;
+        Ok(true)
     }
 
     async fn write_audit_entry(&self, entry: AuditLogEntry) {
@@ -215,7 +260,8 @@ impl AuthGatewayService for AuthService {
         api_key_id: Uuid,
         rpm_override: Option<u32>,
     ) -> RateLimitDecision {
-        let limit = rpm_override.unwrap_or(self.config.default_api_key_rpm);
+        let default_rpm = self.live_default_api_key_rpm.load(Ordering::Acquire);
+        let limit = rpm_override.unwrap_or(default_rpm);
         let bucket = format!("api_key:{api_key_id}");
         self.rate_limiter.check_and_consume(&bucket, limit)
     }
@@ -226,6 +272,7 @@ impl AuthGatewayService for AuthService {
         session_cookie: Option<&str>,
         csrf_header: Option<&str>,
         is_mutating: bool,
+        require_explicit_credential: bool,
         ip_address: Option<String>,
     ) -> Result<AuthPrincipal, CoreError> {
         if let Some(token) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
@@ -240,6 +287,7 @@ impl AuthGatewayService for AuthService {
                         project_id: None,
                         api_key_id: None,
                         session_id: None,
+                        csrf_token: None,
                         scopes: vec!["*".to_owned()],
                         ip_address,
                     });
@@ -276,7 +324,10 @@ impl AuthGatewayService for AuthService {
                 .await;
         }
 
-        if self.config.allow_unauthenticated_dev_admin && self.config.bootstrap_token.is_none() {
+        if !require_explicit_credential
+            && self.config.allow_unauthenticated_dev_admin
+            && self.config.bootstrap_token.is_none()
+        {
             return Ok(AuthPrincipal {
                 scheme: AuthScheme::DevUnauthenticated,
                 role: Role::SystemAdmin,
@@ -286,6 +337,7 @@ impl AuthGatewayService for AuthService {
                 project_id: None,
                 api_key_id: None,
                 session_id: None,
+                csrf_token: None,
                 scopes: vec!["*".to_owned()],
                 ip_address,
             });
@@ -319,10 +371,11 @@ impl AuthGatewayService for AuthService {
         }
 
         // Brute-force login rate limiting by IP and email (NFR-SEC-011).
+        let login_rpm = self.live_login_rate_limit_rpm.load(Ordering::Acquire);
         let email_bucket = format!("login:email:{email}");
         let email_limit = self
             .rate_limiter
-            .check_and_consume(&email_bucket, self.config.login_rate_limit_rpm);
+            .check_and_consume(&email_bucket, login_rpm);
         if !email_limit.allowed {
             return Err(CoreError::RateLimited(
                 "Too many login attempts. Please try again later.".to_owned(),
@@ -330,9 +383,7 @@ impl AuthGatewayService for AuthService {
         }
         if let Some(ref ip) = ip_address {
             let ip_bucket = format!("login:ip:{ip}");
-            let ip_limit = self
-                .rate_limiter
-                .check_and_consume(&ip_bucket, self.config.login_rate_limit_rpm);
+            let ip_limit = self.rate_limiter.check_and_consume(&ip_bucket, login_rpm);
             if !ip_limit.allowed {
                 return Err(CoreError::RateLimited(
                     "Too many login attempts from this address. Please try again later.".to_owned(),
@@ -474,6 +525,118 @@ impl AuthGatewayService for AuthService {
 
     fn permissions_for(&self, principal: &AuthPrincipal) -> Vec<&'static str> {
         permissions_for_role(principal.role)
+    }
+
+    async fn setup_status(&self) -> Result<SetupStatus, CoreError> {
+        let count = self.auth_repo.count_users().await?;
+        Ok(SetupStatus {
+            setup_required: count == 0,
+        })
+    }
+
+    async fn complete_first_run_setup(
+        &self,
+        command: FirstRunSetupCommand,
+        ip_address: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<LoginResult, CoreError> {
+        let login_rpm = self.live_login_rate_limit_rpm.load(Ordering::Acquire);
+        if let Some(ref ip) = ip_address {
+            let ip_bucket = format!("setup:ip:{ip}");
+            let ip_limit = self.rate_limiter.check_and_consume(&ip_bucket, login_rpm);
+            if !ip_limit.allowed {
+                return Err(CoreError::RateLimited(
+                    "Too many setup attempts from this address. Please try again later.".to_owned(),
+                ));
+            }
+        }
+
+        let email = command.email.trim().to_ascii_lowercase();
+        if email.is_empty() || !email.contains('@') || email.len() > 255 {
+            return Err(CoreError::InvalidRequest(
+                "A valid administrator email address is required.".to_owned(),
+            ));
+        }
+        if command.password.len() < 8 {
+            return Err(CoreError::InvalidRequest(
+                "Administrator password must be at least 8 characters long.".to_owned(),
+            ));
+        }
+        let display_name = command.display_name.trim();
+        if display_name.is_empty() || display_name.len() > 150 {
+            return Err(CoreError::InvalidRequest(
+                "Display name must be between 1 and 150 characters.".to_owned(),
+            ));
+        }
+        if let Some(ref org_name) = command.organization_name {
+            if org_name.trim().len() > 150 {
+                return Err(CoreError::InvalidRequest(
+                    "Organization name must be 150 characters or fewer.".to_owned(),
+                ));
+            }
+        }
+
+        let pw_hash = hash_password(&command.password)?;
+        let user_id = Uuid::new_v4();
+        let user = self
+            .auth_repo
+            .bootstrap_first_admin_user(
+                user_id,
+                &email,
+                &pw_hash,
+                display_name,
+                command.organization_name.as_deref(),
+            )
+            .await?;
+
+        let memberships = self.auth_repo.list_user_memberships(user.id).await?;
+        let active_org_id = memberships.first().map(|m| m.organization_id);
+
+        let (raw_token, _prefix, token_hash) = generate_prefixed_secret(SESSION_TOKEN_PREFIX)?;
+        let csrf_token = generate_csrf_token()?;
+        let session_id = Uuid::new_v4();
+        let ttl_hours = i64::try_from(self.config.session_ttl_hours).unwrap_or(24);
+        let expires_at = Utc::now() + Duration::hours(ttl_hours);
+
+        self.auth_repo
+            .create_session(
+                session_id,
+                user.id,
+                active_org_id,
+                &token_hash,
+                &csrf_token,
+                ip_address.as_deref(),
+                user_agent.as_deref(),
+                expires_at,
+            )
+            .await?;
+
+        self.write_audit_entry(AuditLogEntry {
+            id: Uuid::new_v4(),
+            actor_user_id: Some(user.id),
+            organization_id: active_org_id,
+            action: "auth.first_run_setup".to_owned(),
+            resource_type: "user".to_owned(),
+            resource_id: Some(user.id),
+            metadata: sanitize_audit_metadata(json!({
+                "email": user.email,
+                "role": Role::SystemAdmin.as_str(),
+            })),
+            ip_address,
+            created_at: Utc::now(),
+        })
+        .await;
+
+        Ok(LoginResult {
+            session_id,
+            session_token: raw_token,
+            csrf_token,
+            expires_at,
+            user,
+            role: Role::SystemAdmin,
+            active_organization_id: active_org_id,
+            memberships,
+        })
     }
 }
 

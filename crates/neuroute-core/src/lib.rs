@@ -5,9 +5,11 @@ pub mod error;
 pub mod failover;
 pub mod health;
 pub mod model;
+pub mod observability;
 pub mod provider;
 pub mod routing;
 pub mod services;
+pub mod settings;
 pub mod types;
 pub mod usage;
 

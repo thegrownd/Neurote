@@ -1,0 +1,88 @@
+{
+  "uid": "neuroute-gateway-overview",
+  "title": "NEUROUTE Gateway Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["neuroute", "ai-gateway", "prometheus"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "HTTP Request Rate (req/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (route, status) (rate(neuroute_http_requests_total[1m]))",
+          "legendFormat": "{{route}} ({{status}})"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Gateway HTTP Latency P95 (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(neuroute_http_request_duration_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "P95 {{route}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active Requests & SSE Streams",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "neuroute_active_requests", "legendFormat": "Active HTTP" },
+        { "expr": "neuroute_active_streams", "legendFormat": "Active SSE Streams" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Provider Latency P95 (s)",
+      "gridPos": { "h": 6, "w": 16, "x": 8, "y": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, provider, model) (rate(neuroute_provider_latency_seconds_bucket[5m])))",
+          "legendFormat": "{{provider}}/{{model}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Routing Decisions & Failover Events (rate/m)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "targets": [
+        {
+          "expr": "sum by (strategy, outcome) (rate(neuroute_routing_decisions_total[5m]) * 60)",
+          "legendFormat": "route {{strategy}} ({{outcome}})"
+        },
+        {
+          "expr": "sum by (action, failure_class) (rate(neuroute_failover_events_total[5m]) * 60)",
+          "legendFormat": "failover {{action}} ({{failure_class}})"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Token Volume & Cost USD",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "targets": [
+        {
+          "expr": "sum by (token_type) (rate(neuroute_usage_tokens_total[5m]) * 60)",
+          "legendFormat": "tokens/min ({{token_type}})"
+        },
+        {
+          "expr": "sum by (cost_status) (increase(neuroute_usage_cost_usd_total[1h]))",
+          "legendFormat": "USD/hr ({{cost_status}})"
+        }
+      ]
+    }
+  ]
+}

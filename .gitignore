@@ -1,12 +1,18 @@
-# Rust build artifacts
+# Rust build artifacts & local release bundles
 /target
+/dist
 **/*.rs.bk
+
+# Frontend dashboard build & dependencies
+apps/dashboard/node_modules/
+apps/dashboard/dist/
 
 # Local environment & secret files (NEVER commit real secrets)
 .env
 .env.*
 !.env.example
 .local/
+backups/
 *.key
 *.pem
 

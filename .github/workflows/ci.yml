@@ -39,6 +39,13 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Verify benchmarks compile
+        run: cargo test --workspace --benches --no-run
+
+      - name: Validate OpenAPI 3.1 specification syntax
+        run: |
+          python3 -c "import yaml, pathlib; doc = yaml.safe_load(pathlib.Path('docs/api/openapi.yaml').read_text(encoding='utf-8')); assert doc['openapi'].startswith('3.1'); assert '/v1/chat/completions' in doc['paths']; assert '/metrics' in doc['paths']; print('OpenAPI OK:', len(doc['paths']), 'paths')"
+
   test:
     name: Unit, Integration & Migration Tests
     runs-on: ubuntu-latest
@@ -75,6 +82,38 @@ jobs:
       - name: Run integration & empty-DB migration tests
         run: cargo test --workspace --tests -- --nocapture
 
+  dashboard:
+    name: Dashboard Typecheck, Lint, Test & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/dashboard
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/dashboard/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm run test
+
+      - name: Production build
+        run: npm run build
+
   docker-build:
     name: Docker Build
     runs-on: ubuntu-latest
@@ -82,8 +121,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build NEUROUTE Docker image
-        run: docker build -t neuroute:ci .
+      - name: Build NEUROUTE Server Docker image
+        run: docker build -t neuroute-server:ci .
+
+      - name: Build NEUROUTE Dashboard Docker image
+        run: docker build -t neuroute-dashboard:ci ./apps/dashboard
 
   security-audit:
     name: Dependency Security Audit
@@ -96,3 +138,14 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js for frontend dependency audit
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/dashboard/package-lock.json
+
+      - name: Audit dashboard production dependencies
+        working-directory: apps/dashboard
+        run: npm audit --omit=dev --audit-level=moderate

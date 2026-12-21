@@ -16,7 +16,13 @@ const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_REQUEST_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_SHUTDOWN_STREAM_GRACE_SECS: u64 = 5;
 const DEFAULT_READINESS_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_METRICS_ENABLED: bool = true;
+const MIN_METRICS_TOKEN_LEN: usize = 16;
+const DEFAULT_OTEL_ENABLED: bool = false;
+const DEFAULT_OTEL_SERVICE_NAME: &str = "neuroute-gateway";
+const DEFAULT_OTEL_SAMPLE_RATIO: f64 = 1.0;
 const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
 const DEFAULT_DB_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_DB_RUN_MIGRATIONS: bool = true;
@@ -119,6 +125,7 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub redis: RedisConfig,
     pub logging: LoggingConfig,
+    pub observability: ObservabilityConfig,
     pub security: SecurityConfig,
     pub failover: FailoverConfig,
 }
@@ -199,6 +206,27 @@ impl AppConfig {
             errors.push("server.shutdown_timeout_secs must be greater than 0".to_owned());
         }
 
+        let default_stream_grace =
+            DEFAULT_SHUTDOWN_STREAM_GRACE_SECS.min(shutdown_timeout_secs.max(1));
+        let shutdown_stream_grace_secs = resolve_u64(
+            env_map,
+            "NEUROUTE_SHUTDOWN_STREAM_GRACE_SECS",
+            file_cfg
+                .server
+                .as_ref()
+                .and_then(|s| s.shutdown_stream_grace_secs),
+            default_stream_grace,
+            &mut errors,
+        );
+        if shutdown_stream_grace_secs == 0 {
+            errors.push("server.shutdown_stream_grace_secs must be greater than 0".to_owned());
+        } else if shutdown_timeout_secs > 0 && shutdown_stream_grace_secs > shutdown_timeout_secs {
+            errors.push(
+                "server.shutdown_stream_grace_secs must be <= server.shutdown_timeout_secs"
+                    .to_owned(),
+            );
+        }
+
         let readiness_timeout_ms = resolve_u64(
             env_map,
             "NEUROUTE_READINESS_TIMEOUT_MS",
@@ -211,6 +239,23 @@ impl AppConfig {
         );
         if readiness_timeout_ms == 0 {
             errors.push("server.readiness_timeout_ms must be greater than 0".to_owned());
+        }
+
+        let dashboard_dir = env_non_empty(env_map, "NEUROUTE_DASHBOARD_DIR")
+            .or_else(|| {
+                file_cfg
+                    .server
+                    .as_ref()
+                    .and_then(|s| s.dashboard_dir.clone())
+            })
+            .map(PathBuf::from);
+        if let Some(ref dir) = dashboard_dir {
+            if !dir.is_dir() || !dir.join("index.html").is_file() {
+                errors.push(format!(
+                    "NEUROUTE_DASHBOARD_DIR '{}' must be an existing directory containing index.html",
+                    dir.display()
+                ));
+            }
         }
 
         // 3. Database settings
@@ -274,8 +319,89 @@ impl AppConfig {
                 SecretString::new(url_str)
             });
 
-        // 5. Logging level
+        // 5. Logging & Observability (Prometheus /metrics & OpenTelemetry OTLP)
         let log_level = resolve_log_level(&file_cfg, env_map, &mut errors);
+
+        let metrics_enabled = resolve_bool(
+            env_map,
+            "NEUROUTE_METRICS_ENABLED",
+            file_cfg
+                .observability
+                .as_ref()
+                .and_then(|o| o.metrics_enabled),
+            DEFAULT_METRICS_ENABLED,
+            &mut errors,
+        );
+        let metrics_bearer_token = env_non_empty(env_map, "NEUROUTE_METRICS_TOKEN")
+            .or_else(|| {
+                file_cfg
+                    .observability
+                    .as_ref()
+                    .and_then(|o| o.metrics_bearer_token.clone())
+            })
+            .map(SecretString::new);
+        if let Some(token) = &metrics_bearer_token {
+            if token.expose_secret().len() < MIN_METRICS_TOKEN_LEN {
+                errors.push(format!(
+                    "NEUROUTE_METRICS_TOKEN must be at least {MIN_METRICS_TOKEN_LEN} characters when configured"
+                ));
+            }
+        }
+
+        let otel_enabled = resolve_bool(
+            env_map,
+            "NEUROUTE_OTEL_ENABLED",
+            file_cfg.observability.as_ref().and_then(|o| o.otel_enabled),
+            DEFAULT_OTEL_ENABLED,
+            &mut errors,
+        );
+        let otel_exporter_otlp_endpoint =
+            env_non_empty(env_map, "NEUROUTE_OTEL_EXPORTER_OTLP_ENDPOINT").or_else(|| {
+                file_cfg
+                    .observability
+                    .as_ref()
+                    .and_then(|o| o.otel_exporter_otlp_endpoint.clone())
+            });
+        if let Some(ref endpoint) = otel_exporter_otlp_endpoint {
+            validate_url_scheme(
+                endpoint,
+                "NEUROUTE_OTEL_EXPORTER_OTLP_ENDPOINT",
+                &["http", "https"],
+                &mut errors,
+            );
+        } else if otel_enabled {
+            errors.push(
+                "NEUROUTE_OTEL_EXPORTER_OTLP_ENDPOINT is required when NEUROUTE_OTEL_ENABLED=true"
+                    .to_owned(),
+            );
+        }
+
+        let otel_service_name = env_non_empty(env_map, "NEUROUTE_OTEL_SERVICE_NAME")
+            .or_else(|| {
+                file_cfg
+                    .observability
+                    .as_ref()
+                    .and_then(|o| o.otel_service_name.clone())
+            })
+            .unwrap_or_else(|| DEFAULT_OTEL_SERVICE_NAME.to_owned());
+        if otel_service_name.trim().is_empty() || otel_service_name.len() > 128 {
+            errors
+                .push("NEUROUTE_OTEL_SERVICE_NAME must be between 1 and 128 characters".to_owned());
+        }
+
+        let otel_sample_ratio = resolve_f64(
+            env_map,
+            "NEUROUTE_OTEL_SAMPLE_RATIO",
+            file_cfg
+                .observability
+                .as_ref()
+                .and_then(|o| o.otel_sample_ratio),
+            DEFAULT_OTEL_SAMPLE_RATIO,
+            &mut errors,
+        );
+        if !otel_sample_ratio.is_finite() || !(0.0..=1.0).contains(&otel_sample_ratio) {
+            errors.push("NEUROUTE_OTEL_SAMPLE_RATIO must be between 0.0 and 1.0".to_owned());
+        }
 
         // 6. Security settings (Master key, SSRF policy, Admin bootstrap guard)
         let master_key_file_raw =
@@ -449,6 +575,45 @@ impl AppConfig {
             );
         }
 
+        let bootstrap_admin_email = env_non_empty(env_map, "NEUROUTE_BOOTSTRAP_ADMIN_EMAIL")
+            .or_else(|| {
+                file_cfg
+                    .security
+                    .as_ref()
+                    .and_then(|s| s.bootstrap_admin_email.clone())
+            });
+        let bootstrap_admin_password = env_non_empty(env_map, "NEUROUTE_BOOTSTRAP_ADMIN_PASSWORD")
+            .or_else(|| {
+                file_cfg
+                    .security
+                    .as_ref()
+                    .and_then(|s| s.bootstrap_admin_password.clone())
+            })
+            .map(SecretString::new);
+
+        match (&bootstrap_admin_email, &bootstrap_admin_password) {
+            (Some(email), Some(pw)) => {
+                if !email.contains('@') || email.len() > 255 {
+                    errors.push(
+                        "NEUROUTE_BOOTSTRAP_ADMIN_EMAIL must be a valid email address".to_owned(),
+                    );
+                }
+                if pw.expose_secret().len() < 8 {
+                    errors.push(
+                        "NEUROUTE_BOOTSTRAP_ADMIN_PASSWORD must be at least 8 characters"
+                            .to_owned(),
+                    );
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                errors.push(
+                    "NEUROUTE_BOOTSTRAP_ADMIN_EMAIL and NEUROUTE_BOOTSTRAP_ADMIN_PASSWORD must both be configured together"
+                        .to_owned(),
+                );
+            }
+            (None, None) => {}
+        }
+
         // 7. Failover, safe retry, circuit breaker, and concurrency limits
         let retry_max_attempts = resolve_u32(
             env_map,
@@ -585,7 +750,9 @@ impl AppConfig {
                 port,
                 request_body_limit_bytes,
                 shutdown_timeout_secs,
+                shutdown_stream_grace_secs,
                 readiness_timeout_ms,
+                dashboard_dir,
             },
             database: DatabaseConfig {
                 url: db_url,
@@ -595,6 +762,14 @@ impl AppConfig {
             },
             redis: RedisConfig { url: redis_url },
             logging: LoggingConfig { level: log_level },
+            observability: ObservabilityConfig {
+                metrics_enabled,
+                metrics_bearer_token,
+                otel_enabled,
+                otel_exporter_otlp_endpoint,
+                otel_service_name,
+                otel_sample_ratio,
+            },
             security: SecurityConfig {
                 master_key_file,
                 master_key_version,
@@ -607,6 +782,8 @@ impl AppConfig {
                 login_rate_limit_rpm,
                 session_ttl_hours,
                 session_cookie_secure,
+                bootstrap_admin_email,
+                bootstrap_admin_password,
             },
             failover: FailoverConfig {
                 max_attempts: retry_max_attempts,
@@ -633,7 +810,9 @@ pub struct ServerConfig {
     pub port: u16,
     pub request_body_limit_bytes: usize,
     pub shutdown_timeout_secs: u64,
+    pub shutdown_stream_grace_secs: u64,
     pub readiness_timeout_ms: u64,
+    pub dashboard_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -655,6 +834,16 @@ pub struct LoggingConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct ObservabilityConfig {
+    pub metrics_enabled: bool,
+    pub metrics_bearer_token: Option<SecretString>,
+    pub otel_enabled: bool,
+    pub otel_exporter_otlp_endpoint: Option<String>,
+    pub otel_service_name: String,
+    pub otel_sample_ratio: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct SecurityConfig {
     pub master_key_file: PathBuf,
     pub master_key_version: String,
@@ -667,6 +856,8 @@ pub struct SecurityConfig {
     pub login_rate_limit_rpm: u32,
     pub session_ttl_hours: u64,
     pub session_cookie_secure: bool,
+    pub bootstrap_admin_email: Option<String>,
+    pub bootstrap_admin_password: Option<SecretString>,
 }
 
 #[derive(Debug, Clone)]
@@ -689,6 +880,7 @@ struct FileConfig {
     database: Option<FileDatabaseConfig>,
     redis: Option<FileRedisConfig>,
     logging: Option<FileLoggingConfig>,
+    observability: Option<FileObservabilityConfig>,
     security: Option<FileSecurityConfig>,
     failover: Option<FileFailoverConfig>,
 }
@@ -700,7 +892,9 @@ struct FileServerConfig {
     port: Option<u16>,
     request_body_limit_bytes: Option<usize>,
     shutdown_timeout_secs: Option<u64>,
+    shutdown_stream_grace_secs: Option<u64>,
     readiness_timeout_ms: Option<u64>,
+    dashboard_dir: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -726,6 +920,17 @@ struct FileLoggingConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FileObservabilityConfig {
+    metrics_enabled: Option<bool>,
+    metrics_bearer_token: Option<String>,
+    otel_enabled: Option<bool>,
+    otel_exporter_otlp_endpoint: Option<String>,
+    otel_service_name: Option<String>,
+    otel_sample_ratio: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileSecurityConfig {
     master_key_file: Option<String>,
     master_key_version: Option<String>,
@@ -738,6 +943,8 @@ struct FileSecurityConfig {
     login_rate_limit_rpm: Option<u32>,
     session_ttl_hours: Option<u64>,
     session_cookie_secure: Option<bool>,
+    bootstrap_admin_email: Option<String>,
+    bootstrap_admin_password: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -912,6 +1119,26 @@ fn resolve_usize(
                 errors.push(format!(
                     "invalid {env_key} '{raw}': expected a positive integer"
                 ));
+                default
+            }
+        }
+    } else {
+        file_val.unwrap_or(default)
+    }
+}
+
+fn resolve_f64(
+    env_map: &HashMap<String, String>,
+    env_key: &str,
+    file_val: Option<f64>,
+    default: f64,
+    errors: &mut Vec<String>,
+) -> f64 {
+    if let Some(raw) = env_non_empty(env_map, env_key) {
+        match raw.parse::<f64>() {
+            Ok(v) => v,
+            Err(_) => {
+                errors.push(format!("invalid {env_key} '{raw}': expected a number"));
                 default
             }
         }
@@ -1294,5 +1521,57 @@ admin_bootstrap_token = "staging-bootstrap-token-0123456789"
 
         let err = AppConfig::load_from_sources(None, &env).unwrap_err();
         assert!(matches!(err, ConfigError::Validation(_)));
+    }
+
+    #[test]
+    fn validates_observability_and_graceful_shutdown_settings() {
+        let key_file = write_temp_key(&"a".repeat(64).into_bytes());
+        let mut env = base_valid_env(key_file.path());
+        env.insert("NEUROUTE_OTEL_ENABLED".to_owned(), "true".to_owned());
+        env.insert("NEUROUTE_OTEL_SAMPLE_RATIO".to_owned(), "1.5".to_owned());
+        env.insert("NEUROUTE_METRICS_TOKEN".to_owned(), "short".to_owned());
+        env.insert("NEUROUTE_SHUTDOWN_TIMEOUT_SECS".to_owned(), "10".to_owned());
+        env.insert(
+            "NEUROUTE_SHUTDOWN_STREAM_GRACE_SECS".to_owned(),
+            "20".to_owned(),
+        );
+
+        let err = AppConfig::load_from_sources(None, &env).unwrap_err();
+        match err {
+            ConfigError::Validation(issues) => {
+                assert!(issues
+                    .iter()
+                    .any(|m| m.contains("NEUROUTE_OTEL_EXPORTER_OTLP_ENDPOINT")));
+                assert!(issues
+                    .iter()
+                    .any(|m| m.contains("NEUROUTE_OTEL_SAMPLE_RATIO")));
+                assert!(issues.iter().any(|m| m.contains("NEUROUTE_METRICS_TOKEN")));
+                assert!(issues
+                    .iter()
+                    .any(|m| m.contains("shutdown_stream_grace_secs")));
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
+
+        // Valid OTel + metrics bearer token + shutdown grace
+        env.insert(
+            "NEUROUTE_OTEL_EXPORTER_OTLP_ENDPOINT".to_owned(),
+            "http://127.0.0.1:4318/v1/traces".to_owned(),
+        );
+        env.insert("NEUROUTE_OTEL_SAMPLE_RATIO".to_owned(), "0.5".to_owned());
+        env.insert(
+            "NEUROUTE_METRICS_TOKEN".to_owned(),
+            "metrics-scrape-secret-token-12345".to_owned(),
+        );
+        env.insert(
+            "NEUROUTE_SHUTDOWN_STREAM_GRACE_SECS".to_owned(),
+            "4".to_owned(),
+        );
+
+        let cfg = AppConfig::load_from_sources(None, &env).unwrap();
+        assert!(cfg.observability.metrics_enabled);
+        assert!(cfg.observability.otel_enabled);
+        assert_eq!(cfg.server.shutdown_stream_grace_secs, 4);
+        assert!(!format!("{cfg:?}").contains("metrics-scrape-secret-token"));
     }
 }

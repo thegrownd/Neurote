@@ -21,6 +21,24 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Returns the canonical `SCREAMING_SNAKE_CASE` wire representation (`NR-SRS-001 §12.1`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::Unauthorized => "UNAUTHORIZED",
+            Self::Forbidden => "FORBIDDEN",
+            Self::ModelNotFound => "MODEL_NOT_FOUND",
+            Self::ModelUnavailable => "MODEL_UNAVAILABLE",
+            Self::ProviderUnavailable => "PROVIDER_UNAVAILABLE",
+            Self::ProviderTimeout => "PROVIDER_TIMEOUT",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::RoutingFailed => "ROUTING_FAILED",
+            Self::UpstreamError => "UPSTREAM_ERROR",
+            Self::InternalError => "INTERNAL_ERROR",
+        }
+    }
+
     /// Maps a canonical NEUROUTE error code to its standard HTTP status code.
     #[must_use]
     pub const fn http_status_code(self) -> u16 {

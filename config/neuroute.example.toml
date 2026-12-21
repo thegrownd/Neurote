@@ -9,6 +9,7 @@ host = "127.0.0.1"
 port = 8080
 request_body_limit_bytes = 2097152 # 2 MiB
 shutdown_timeout_secs = 30
+shutdown_stream_grace_secs = 5
 readiness_timeout_ms = 2000
 
 [database]
@@ -19,6 +20,14 @@ run_migrations = true
 
 [logging]
 level = "info"
+
+[observability]
+metrics_enabled = true
+# metrics_bearer_token = "replace-with-strong-metrics-scrape-token" # Recommended in production
+otel_enabled = false
+# otel_exporter_otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+otel_service_name = "neuroute-gateway"
+otel_sample_ratio = 1.0
 
 [security]
 # Prefer supplying NEUROUTE_MASTER_KEY_FILE via environment variable or mounted container secret.
@@ -33,6 +42,8 @@ rate_limit_default_rpm = 60
 login_rate_limit_rpm = 10
 session_ttl_hours = 24
 session_cookie_secure = false # Always true in production
+# bootstrap_admin_email = "admin@neuroute.local"
+# bootstrap_admin_password = "change-me-strong-password" # Prefer environment variable in production
 
 [failover]
 max_attempts = 2

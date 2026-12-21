@@ -19,6 +19,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::error::{extract_json, ApiError};
+use crate::shutdown::{ActiveStreamGuard, ShutdownHandle};
 use crate::GatewayState;
 
 const HEADER_POLICY: &str = "x-neuroute-policy";
@@ -165,7 +166,7 @@ fn extract_routing_options(
     })
 }
 
-fn attach_routing_headers(
+pub(crate) fn attach_routing_headers(
     response: &mut Response,
     provider_slug: &str,
     model_identifier: &str,
@@ -204,7 +205,7 @@ pub async fn chat_completions(
             .await
             .map_err(|err| ApiError::new(err, request_id.clone()))?;
 
-        let mut resp = build_sse_response(routed.stream, request_id);
+        let mut resp = build_sse_response(routed.stream, request_id, state.shutdown.clone());
         attach_routing_headers(
             &mut resp,
             &routed.provider_slug,
@@ -235,15 +236,59 @@ enum SsePhase {
     Finished,
 }
 
-fn build_sse_response(chunk_stream: ChatChunkStream, request_id: RequestId) -> Response {
+pub(crate) fn build_sse_response(
+    chunk_stream: ChatChunkStream,
+    request_id: RequestId,
+    shutdown: ShutdownHandle,
+) -> Response {
+    let stream_guard: ActiveStreamGuard = shutdown.track_stream();
+    let stop_rx = shutdown.subscribe_stream_stop();
+
     let event_stream = futures_util::stream::unfold(
-        (chunk_stream, request_id, SsePhase::Streaming),
-        |(mut stream, req_id, phase)| async move {
+        (
+            chunk_stream,
+            request_id,
+            stop_rx,
+            stream_guard,
+            SsePhase::Streaming,
+        ),
+        |(mut stream, req_id, mut stop_rx, guard, phase)| async move {
             if matches!(phase, SsePhase::Finished) {
                 return None;
             }
 
-            match stream.next().await {
+            if *stop_rx.borrow() {
+                let envelope = neuroute_core::error::CoreError::ProviderUnavailable(
+                    "Server is shutting down; stream terminated gracefully.".to_owned(),
+                )
+                .to_error_envelope(&req_id);
+                let payload = serde_json::to_string(&envelope).unwrap_or_default();
+                return Some((
+                    Ok::<Event, Infallible>(Event::default().event("error").data(payload)),
+                    (stream, req_id, stop_rx, guard, SsePhase::Finished),
+                ));
+            }
+
+            let next_item = tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_ok() && *stop_rx.borrow() {
+                        let envelope = neuroute_core::error::CoreError::ProviderUnavailable(
+                            "Server is shutting down; stream terminated gracefully.".to_owned(),
+                        )
+                        .to_error_envelope(&req_id);
+                        let payload = serde_json::to_string(&envelope).unwrap_or_default();
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("error").data(payload)),
+                            (stream, req_id, stop_rx, guard, SsePhase::Finished),
+                        ));
+                    }
+                    stream.next().await
+                }
+                item = stream.next() => item,
+            };
+
+            match next_item {
                 Some(Ok(chunk)) => {
                     let event = match serde_json::to_string(&chunk) {
                         Ok(json_str) => Event::default().data(json_str),
@@ -262,23 +307,26 @@ fn build_sse_response(chunk_stream: ChatChunkStream, request_id: RequestId) -> R
                                 Ok::<Event, Infallible>(
                                     Event::default().event("error").data(payload),
                                 ),
-                                (stream, req_id, SsePhase::Finished),
+                                (stream, req_id, stop_rx, guard, SsePhase::Finished),
                             ));
                         }
                     };
-                    Some((Ok(event), (stream, req_id, SsePhase::Streaming)))
+                    Some((
+                        Ok(event),
+                        (stream, req_id, stop_rx, guard, SsePhase::Streaming),
+                    ))
                 }
                 Some(Err(err)) => {
                     let envelope = err.to_error_envelope(&req_id);
                     let payload = serde_json::to_string(&envelope).unwrap_or_default();
                     Some((
                         Ok(Event::default().event("error").data(payload)),
-                        (stream, req_id, SsePhase::Finished),
+                        (stream, req_id, stop_rx, guard, SsePhase::Finished),
                     ))
                 }
                 None => Some((
                     Ok(Event::default().data("[DONE]")),
-                    (stream, req_id, SsePhase::Finished),
+                    (stream, req_id, stop_rx, guard, SsePhase::Finished),
                 )),
             }
         },

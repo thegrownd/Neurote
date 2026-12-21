@@ -4,6 +4,7 @@ pub mod auth;
 pub mod models;
 pub mod providers;
 pub mod routing;
+pub mod settings;
 pub mod usage;
 
 use std::fmt;

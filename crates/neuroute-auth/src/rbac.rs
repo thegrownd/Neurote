@@ -21,6 +21,9 @@ pub const ALL_PERMISSIONS: &[Permission] = &[
     Permission::ProjectsWrite,
     Permission::UsersRead,
     Permission::UsersWrite,
+    Permission::SettingsRead,
+    Permission::SettingsWrite,
+    Permission::PlaygroundUse,
 ];
 
 /// Evaluates whether a canonical [`Role`] holds a given [`Permission`].
@@ -44,6 +47,8 @@ pub const fn has_permission(role: Role, permission: Permission) -> bool {
                 | Permission::ProjectsWrite
                 | Permission::UsersRead
                 | Permission::UsersWrite
+                | Permission::SettingsRead
+                | Permission::PlaygroundUse
         ),
         Role::Developer => matches!(
             permission,
@@ -56,6 +61,8 @@ pub const fn has_permission(role: Role, permission: Permission) -> bool {
                 | Permission::UsageRead
                 | Permission::OrganizationsRead
                 | Permission::ProjectsRead
+                | Permission::SettingsRead
+                | Permission::PlaygroundUse
         ),
         Role::Viewer => matches!(
             permission,
@@ -67,6 +74,7 @@ pub const fn has_permission(role: Role, permission: Permission) -> bool {
                 | Permission::AuditLogsRead
                 | Permission::OrganizationsRead
                 | Permission::ProjectsRead
+                | Permission::SettingsRead
         ),
         Role::AnonymousApiClient => false,
     }

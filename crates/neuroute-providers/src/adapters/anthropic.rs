@@ -10,7 +10,9 @@ use neuroute_core::chat::{
     MessageContent, MessageRole, TokenUsage, ToolCall, ToolCallDelta,
 };
 use neuroute_core::error::CoreError;
-use neuroute_core::provider::{ConnectionTestResult, ProviderCallContext, ProviderType};
+use neuroute_core::provider::{
+    ConnectionTestResult, DiscoveredModel, ProviderCallContext, ProviderType,
+};
 use neuroute_core::types::ProviderHealthStatus;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -663,5 +665,74 @@ impl ProviderAdapter for AnthropicAdapter {
             .await;
 
         build_connection_test_result(ctx.provider_id, "anthropic", start, resp).await
+    }
+
+    async fn discover_models(
+        &self,
+        client: &Client,
+        ctx: &ProviderCallContext,
+    ) -> Result<Vec<DiscoveredModel>, CoreError> {
+        #[derive(Debug, Deserialize)]
+        struct AnthropicModelsResponse {
+            #[serde(default)]
+            data: Vec<AnthropicModelEntry>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct AnthropicModelEntry {
+            id: String,
+            #[serde(default)]
+            display_name: Option<String>,
+        }
+
+        let api_key = require_api_key(ctx)?;
+        let endpoint = anthropic_endpoint(&ctx.base_url, "/models");
+        let resp = client
+            .get(&endpoint)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header(UPSTREAM_REQUEST_ID_HEADER, ctx.request_id.as_str())
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error("anthropic", &err))?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_upstream_http_status("anthropic", status, &body));
+        }
+
+        let parsed: AnthropicModelsResponse = serde_json::from_str(&body).map_err(|_| {
+            CoreError::UpstreamError(
+                "Upstream provider 'anthropic' returned an invalid models catalog payload."
+                    .to_owned(),
+            )
+        })?;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut models = Vec::new();
+        for item in parsed.data {
+            let id = item.id.trim().to_owned();
+            if id.is_empty() || id.len() > 200 || !seen.insert(id.clone()) {
+                continue;
+            }
+            let display_name = item
+                .display_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            models.push(DiscoveredModel {
+                model_identifier: id,
+                display_name,
+                context_window: None,
+                owned_by: Some("anthropic".to_owned()),
+                already_registered: false,
+            });
+            if models.len() >= 500 {
+                break;
+            }
+        }
+        models.sort_by(|a, b| a.model_identifier.cmp(&b.model_identifier));
+        Ok(models)
     }
 }

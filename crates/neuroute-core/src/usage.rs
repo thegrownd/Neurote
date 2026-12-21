@@ -253,13 +253,108 @@ pub struct UsageReport {
     pub data: Vec<UsageRecordView>,
 }
 
+/// Metadata-only request execution log entry (`GET /api/admin/requests`).
+///
+/// Strictly excludes prompts and response bodies (`NFR-PRIV-001`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestLogView {
+    pub id: Uuid,
+    pub request_id: String,
+    pub organization_id: Uuid,
+    pub project_id: Uuid,
+    pub api_key_id: Option<Uuid>,
+    pub requested_model: Option<String>,
+    pub provider_id: Option<Uuid>,
+    pub provider_slug: Option<String>,
+    pub selected_model_id: Option<Uuid>,
+    pub model_identifier: Option<String>,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub cost_amount: Option<Decimal>,
+    pub currency: Option<String>,
+    pub cost_status: Option<CostStatus>,
+    pub usage_status: Option<UsageStatus>,
+    pub started_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Filter for listing request execution logs (`GET /api/admin/requests`).
+#[derive(Debug, Clone, Default)]
+pub struct RequestLogFilter {
+    pub organization_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    pub provider_id: Option<Uuid>,
+    pub status: Option<String>,
+    pub request_id: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// Latest operational health snapshot for a single provider (`GET /api/admin/monitoring`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHealthSummary {
+    pub provider_id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub provider_type: String,
+    pub provider_status: String,
+    pub health_status: String,
+    pub latency_ms: Option<i64>,
+    pub error_code: Option<String>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+/// Compact prompt-free routing decision record for monitoring (`GET /api/admin/monitoring`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingDecisionSummary {
+    pub id: Uuid,
+    pub request_id: String,
+    pub project_id: Option<Uuid>,
+    pub policy_name: Option<String>,
+    pub strategy: String,
+    pub requested_model: String,
+    pub selected_provider_slug: Option<String>,
+    pub selected_model_identifier: Option<String>,
+    pub model_substituted: bool,
+    pub outcome: String,
+    pub error_code: Option<String>,
+    pub decided_at: DateTime<Utc>,
+}
+
+/// Compact failover / retry / circuit-open event for monitoring (`GET /api/admin/monitoring`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailoverEventSummary {
+    pub id: Uuid,
+    pub request_id: String,
+    pub attempt_number: i32,
+    pub from_provider_slug: Option<String>,
+    pub to_provider_slug: Option<String>,
+    pub failure_class: String,
+    pub action: String,
+    pub reason: String,
+    pub backoff_ms: Option<i64>,
+    pub occurred_at: DateTime<Utc>,
+}
+
+/// Aggregated monitoring telemetry snapshot (`GET /api/admin/monitoring`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitoringSnapshot {
+    pub provider_health: Vec<ProviderHealthSummary>,
+    pub recent_routing_decisions: Vec<RoutingDecisionSummary>,
+    pub recent_failovers: Vec<FailoverEventSummary>,
+}
+
 /// Non-blocking usage recorder abstraction injected into the execution pipeline (`SRS §3.5 #6`).
 #[async_trait]
 pub trait UsageRecorder: Send + Sync + fmt::Debug {
     async fn record_completed(&self, event: CompletedRequestEvent);
 }
 
-/// Storage abstraction for `request_records`, `usage_records`, and historical `model_pricing`.
+/// Storage abstraction for `request_records`, `usage_records`, monitoring, and historical `model_pricing`.
 #[async_trait]
 pub trait UsageRepository: Send + Sync + fmt::Debug {
     /// Looks up the historical `model_pricing` row effective at exact timestamp `at` (`FR-MOD-004`).
@@ -278,4 +373,17 @@ pub trait UsageRepository: Send + Sync + fmt::Debug {
 
     /// Queries usage records and summary totals scoped by filter (enforcing org isolation).
     async fn query_usage(&self, filter: &UsageFilter) -> Result<UsageReport, CoreError>;
+
+    /// Lists metadata-only request logs (zero prompts/response bodies; org-isolated).
+    async fn list_request_logs(
+        &self,
+        filter: &RequestLogFilter,
+    ) -> Result<Vec<RequestLogView>, CoreError>;
+
+    /// Fetches live provider health summaries, recent routing traces, and failover events.
+    async fn get_monitoring_snapshot(
+        &self,
+        org_scope: Option<Uuid>,
+        limit: i64,
+    ) -> Result<MonitoringSnapshot, CoreError>;
 }

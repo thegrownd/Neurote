@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use neuroute_core::failover::{CircuitBreakerConfig, CircuitState, FailureClass};
@@ -45,7 +45,7 @@ impl Default for ProviderCircuit {
 /// Per-provider circuit breaker state machine (`Closed` / `Open` / `HalfOpen`; `FR-FAIL-002`, `AC-021`).
 #[derive(Debug)]
 pub struct CircuitBreakerRegistry {
-    config: CircuitBreakerConfig,
+    config: RwLock<CircuitBreakerConfig>,
     clock: Arc<dyn Clock>,
     entries: Mutex<HashMap<Uuid, ProviderCircuit>>,
 }
@@ -54,7 +54,7 @@ impl CircuitBreakerRegistry {
     #[must_use]
     pub fn new(config: CircuitBreakerConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
-            config,
+            config: RwLock::new(config),
             clock,
             entries: Mutex::new(HashMap::new()),
         }
@@ -65,8 +65,25 @@ impl CircuitBreakerRegistry {
         Self::new(config, Arc::new(SystemClock))
     }
 
+    /// Hot-reloads circuit breaker thresholds live without discarding active breaker state (`v1.1.0`).
+    pub fn update_config(&self, config: CircuitBreakerConfig) {
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = config;
+    }
+
+    #[must_use]
+    pub fn current_config(&self) -> CircuitBreakerConfig {
+        *self
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn open_duration(&self) -> Duration {
-        Duration::from_secs(self.config.open_duration_secs)
+        Duration::from_secs(self.current_config().open_duration_secs)
     }
 
     /// Returns the effective current [`CircuitState`] for `provider_id`.
@@ -148,7 +165,7 @@ impl CircuitBreakerRegistry {
                 }
             }
             CircuitState::HalfOpen => {
-                if entry.half_open_in_flight < self.config.half_open_max_probes {
+                if entry.half_open_in_flight < self.current_config().half_open_max_probes {
                     entry.half_open_in_flight += 1;
                     true
                 } else {
@@ -173,7 +190,7 @@ impl CircuitBreakerRegistry {
             CircuitState::HalfOpen => {
                 entry.half_open_in_flight = entry.half_open_in_flight.saturating_sub(1);
                 entry.consecutive_successes += 1;
-                if entry.consecutive_successes >= self.config.success_threshold {
+                if entry.consecutive_successes >= self.current_config().success_threshold {
                     entry.state = CircuitState::Closed;
                     entry.consecutive_failures = 0;
                     entry.consecutive_successes = 0;
@@ -210,7 +227,7 @@ impl CircuitBreakerRegistry {
         match entry.state {
             CircuitState::Closed => {
                 entry.consecutive_failures += 1;
-                if entry.consecutive_failures >= self.config.failure_threshold {
+                if entry.consecutive_failures >= self.current_config().failure_threshold {
                     entry.state = CircuitState::Open;
                     entry.opened_at = Some(now);
                     entry.consecutive_successes = 0;

@@ -8,22 +8,29 @@ use crate::audit::{AuditLogFilter, AuditLogView};
 use crate::auth::{
     ApiKeyFilter, ApiKeyView, AuthPrincipal, AuthenticatedApiKey, CreateApiKeyCommand,
     CreateOrganizationCommand, CreateProjectCommand, CreateUserCommand, CreatedApiKey,
-    LoginCommand, LoginResult, OrganizationMemberView, OrganizationView, Permission, ProjectView,
-    RateLimitDecision, UpsertOrganizationMemberCommand, UserView,
+    FirstRunSetupCommand, LoginCommand, LoginResult, OrganizationMemberView, OrganizationView,
+    Permission, ProjectView, RateLimitDecision, SetupStatus, UpsertOrganizationMemberCommand,
+    UserView,
 };
 use crate::chat::{ChatCompletionRequest, RoutedChatResponse, RoutedChatStream};
 use crate::error::CoreError;
-use crate::model::{ModelFilter, ModelView, RegisterModelCommand, UpdateModelCommand};
+use crate::model::{
+    BatchRegisterModelsCommand, BatchRegisterModelsResult, ModelFilter, ModelView,
+    RegisterModelCommand, UpdateModelCommand,
+};
 use crate::provider::{
-    ConnectionTestResult, CreateProviderCommand, DeleteProviderOutcome, ProviderView,
-    UpdateProviderCommand,
+    ConnectionTestResult, CreateProviderCommand, DeleteProviderOutcome, ModelDiscoveryResult,
+    ProviderView, UpdateProviderCommand,
 };
 use crate::routing::{
     CreateRoutingPolicyCommand, RequestRoutingOptions, RoutingPolicyView,
     UpdateRoutingPolicyCommand,
 };
+use crate::settings::{RuntimeSettings, UpdateRuntimeSettingsCommand};
 use crate::types::RequestId;
-use crate::usage::{UsageFilter, UsageReport};
+use crate::usage::{
+    MonitoringSnapshot, RequestLogFilter, RequestLogView, UsageFilter, UsageReport,
+};
 
 /// Administrative service trait for Provider Management (`FR-PROV-001`..`005`, `AC-012`, `AC-013`).
 #[async_trait]
@@ -54,6 +61,13 @@ pub trait ProviderAdminService: Send + Sync + Debug {
         id: Uuid,
         request_id: &RequestId,
     ) -> Result<ConnectionTestResult, CoreError>;
+
+    /// Discovers live upstream models for a configured provider via its SSRF-safe adapter (`v1.1.0`).
+    async fn discover_provider_models(
+        &self,
+        id: Uuid,
+        request_id: &RequestId,
+    ) -> Result<ModelDiscoveryResult, CoreError>;
 }
 
 /// Administrative service trait for Model Registry management (`FR-MOD-001`..`004`, `AC-014`).
@@ -62,6 +76,11 @@ pub trait ModelAdminService: Send + Sync + Debug {
     async fn list_models(&self, filter: &ModelFilter) -> Result<Vec<ModelView>, CoreError>;
 
     async fn register_model(&self, command: RegisterModelCommand) -> Result<ModelView, CoreError>;
+
+    async fn batch_register_models(
+        &self,
+        command: BatchRegisterModelsCommand,
+    ) -> Result<BatchRegisterModelsResult, CoreError>;
 
     async fn update_model(
         &self,
@@ -128,12 +147,17 @@ pub trait AuthGatewayService: Send + Sync + Debug {
 
     /// Authenticates an administrative caller via Bootstrap Bearer Token, Session Cookie + CSRF,
     /// or Session Bearer Token (`NFR-SEC-007`, `NFR-SEC-010`).
+    ///
+    /// When `require_explicit_credential` is `true` (e.g. `/api/auth/me`, `/api/auth/logout`),
+    /// unauthenticated development fallback is disabled so browsers cleanly detect logged-out state.
+    #[allow(clippy::too_many_arguments)]
     async fn authenticate_admin_request(
         &self,
         bearer_token: Option<&str>,
         session_cookie: Option<&str>,
         csrf_header: Option<&str>,
         is_mutating: bool,
+        require_explicit_credential: bool,
         ip_address: Option<String>,
     ) -> Result<AuthPrincipal, CoreError>;
 
@@ -158,6 +182,17 @@ pub trait AuthGatewayService: Send + Sync + Debug {
 
     /// Lists all permissions granted to the given principal (for `/api/auth/me`).
     fn permissions_for(&self, principal: &AuthPrincipal) -> Vec<&'static str>;
+
+    /// Returns whether the instance still requires first-run administrator setup (`GET /api/auth/setup-status`).
+    async fn setup_status(&self) -> Result<SetupStatus, CoreError>;
+
+    /// Atomically creates the initial System Administrator when zero users exist and logs them in (`POST /api/auth/setup`).
+    async fn complete_first_run_setup(
+        &self,
+        command: FirstRunSetupCommand,
+        ip_address: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<LoginResult, CoreError>;
 }
 
 /// Administrative service trait for Virtual API Key lifecycle (`POST/GET/DELETE /api/admin/api-keys`).
@@ -175,12 +210,23 @@ pub trait ApiKeyAdminService: Send + Sync + Debug {
     async fn revoke_api_key(&self, id: Uuid) -> Result<ApiKeyView, CoreError>;
 }
 
-/// Administrative service trait for usage & cost reporting (`GET /api/admin/usage`, `AC-027`, `AC-028`).
+/// Administrative service trait for usage, request logs, & monitoring (`AC-027`, `AC-028`, `AC-035`, `AC-036`).
 #[async_trait]
 pub trait UsageAdminService: Send + Sync + Debug {
     async fn query_usage(&self, filter: &UsageFilter) -> Result<UsageReport, CoreError>;
 
     async fn export_usage_csv(&self, filter: &UsageFilter) -> Result<String, CoreError>;
+
+    async fn list_request_logs(
+        &self,
+        filter: &RequestLogFilter,
+    ) -> Result<Vec<RequestLogView>, CoreError>;
+
+    async fn get_monitoring_snapshot(
+        &self,
+        org_scope: Option<Uuid>,
+        limit: i64,
+    ) -> Result<MonitoringSnapshot, CoreError>;
 }
 
 /// Administrative service trait for redacted audit trail (`GET /api/admin/audit-logs`, `AC-029`).
@@ -231,4 +277,18 @@ pub trait IdentityAdminService: Send + Sync + Debug {
         organization_id: Uuid,
         command: UpsertOrganizationMemberCommand,
     ) -> Result<OrganizationMemberView, CoreError>;
+}
+
+/// Administrative service trait for soft-coded, hot-reloadable runtime gateway settings (`v1.1.0`).
+#[async_trait]
+pub trait SettingsAdminService: Send + Sync + Debug {
+    /// Returns the current live runtime settings snapshot.
+    fn get_live_settings(&self) -> RuntimeSettings;
+
+    /// Persists and atomically hot-reloads runtime settings across gateway subsystems.
+    async fn update_settings(
+        &self,
+        command: UpdateRuntimeSettingsCommand,
+        actor_user_id: Option<Uuid>,
+    ) -> Result<RuntimeSettings, CoreError>;
 }

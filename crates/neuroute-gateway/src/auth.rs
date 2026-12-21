@@ -8,10 +8,11 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use neuroute_core::auth::{
-    AuthPrincipal, AuthScheme, LoginCommand, OrganizationMemberView, RateLimitDecision, Role,
-    UserView,
+    AuthPrincipal, AuthScheme, FirstRunSetupCommand, LoginCommand, OrganizationMemberView,
+    RateLimitDecision, Role, UserView,
 };
 use neuroute_core::error::CoreError;
+use neuroute_core::settings::UpdateRuntimeSettingsCommand;
 use neuroute_core::types::RequestId;
 use serde::Serialize;
 use uuid::Uuid;
@@ -174,12 +175,11 @@ pub async fn v1_api_key_middleware(
     response
 }
 
-/// Backend RBAC authentication & CSRF protection middleware for `/api/admin/*` and `/api/auth/me`
-/// (`NFR-SEC-007`, `NFR-SEC-010`, `AC-025`).
-pub async fn admin_rbac_middleware(
-    State(state): State<GatewayState>,
+async fn authenticate_admin_inner(
+    state: GatewayState,
     mut request: Request,
     next: Next,
+    require_explicit_credential: bool,
 ) -> Response {
     let request_id = request
         .extensions()
@@ -207,6 +207,7 @@ pub async fn admin_rbac_middleware(
             session_cookie.as_deref(),
             csrf_header.as_deref(),
             is_mutating,
+            require_explicit_credential,
             ip_address,
         )
         .await
@@ -217,6 +218,26 @@ pub async fn admin_rbac_middleware(
 
     request.extensions_mut().insert(principal);
     next.run(request).await
+}
+
+/// Backend RBAC authentication & CSRF protection middleware for `/api/admin/*`
+/// (`NFR-SEC-007`, `NFR-SEC-010`, `AC-025`).
+pub async fn admin_rbac_middleware(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    authenticate_admin_inner(state, request, next, false).await
+}
+
+/// Explicit-credential session authentication middleware for `/api/auth/me` and `/api/auth/logout`.
+/// Never falls back to unauthenticated development mode so browsers accurately detect login state.
+pub async fn session_auth_middleware(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    authenticate_admin_inner(state, request, next, true).await
 }
 
 #[derive(Debug, Serialize)]
@@ -243,6 +264,7 @@ struct MeResponse {
     actor_user_id: Option<Uuid>,
     actor_email: Option<String>,
     organization_id: Option<Uuid>,
+    csrf_token: Option<String>,
     permissions: Vec<&'static str>,
 }
 
@@ -341,7 +363,94 @@ pub async fn me(
             actor_user_id: principal.actor_user_id,
             actor_email: principal.actor_email,
             organization_id: principal.organization_id,
+            csrf_token: principal.csrf_token,
             permissions,
         }),
     )
+}
+
+/// `GET /api/auth/setup-status` — Reports whether the instance still requires first-run admin setup.
+pub async fn setup_status(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+) -> Result<impl IntoResponse, ApiError> {
+    let status = state
+        .auth
+        .setup_status()
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+    Ok((StatusCode::OK, Json(status)))
+}
+
+/// `POST /api/auth/setup` — Atomically creates the very first System Administrator when zero users
+/// exist and signs them in with an `HttpOnly` session cookie + CSRF token (`v1.1.0`).
+pub async fn first_run_setup(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    headers: HeaderMap,
+    payload: Result<Json<FirstRunSetupCommand>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let cmd = extract_json(payload, &request_id)?;
+    let gateway_display_name = cmd
+        .gateway_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let ip_address = extract_client_ip(&headers);
+    let user_agent = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let result = state
+        .auth
+        .complete_first_run_setup(cmd, ip_address, user_agent)
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+
+    if let Some(display_name) = gateway_display_name {
+        let patch = UpdateRuntimeSettingsCommand {
+            gateway_display_name: Some(display_name),
+            ..UpdateRuntimeSettingsCommand::default()
+        };
+        if let Err(err) = state
+            .settings
+            .update_settings(patch, Some(result.user.id))
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to persist gateway_display_name during first-run setup"
+            );
+        }
+    }
+
+    let max_age = (result.expires_at - Utc::now()).num_seconds().max(0);
+    let set_cookie = build_session_cookie_header(
+        result.session_token.expose_secret(),
+        max_age,
+        state.security.session_cookie_secure,
+    );
+
+    let mut resp = (
+        StatusCode::CREATED,
+        Json(LoginResponse {
+            session_id: result.session_id,
+            session_token: result.session_token.expose_secret().to_owned(),
+            csrf_token: result.csrf_token,
+            expires_at: result.expires_at,
+            user: result.user,
+            role: result.role,
+            active_organization_id: result.active_organization_id,
+            memberships: result.memberships,
+        }),
+    )
+        .into_response();
+
+    if let Ok(val) = HeaderValue::from_str(&set_cookie) {
+        resp.headers_mut().insert(http::header::SET_COOKIE, val);
+    }
+
+    Ok(resp)
 }

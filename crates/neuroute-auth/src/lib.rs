@@ -127,6 +127,7 @@ mod tests {
             project_id: None,
             api_key_id: None,
             session_id: None,
+            csrf_token: None,
             scopes: vec![],
             ip_address: None,
         };
@@ -141,6 +142,7 @@ mod tests {
             project_id: None,
             api_key_id: None,
             session_id: Some(Uuid::new_v4()),
+            csrf_token: Some("csrf-test".to_owned()),
             scopes: vec![],
             ip_address: None,
         };

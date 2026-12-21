@@ -19,4 +19,9 @@ serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 rust_decimal.workspace = true
+
+[[bench]]
+name = "routing_bench"
+harness = false

@@ -1,5 +1,6 @@
-# Exclude build outputs, git history, local secrets, and reference docs
+# Exclude build outputs, git history, local secrets, dashboard, and reference docs
 target/
+apps/dashboard/
 .git/
 .github/
 .env

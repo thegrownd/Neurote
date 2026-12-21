@@ -8,7 +8,9 @@ use chrono::Utc;
 use http::StatusCode;
 use neuroute_core::chat::{ChatChunkStream, ChatCompletionRequest, ChatCompletionResponse};
 use neuroute_core::error::{CoreError, ErrorCode};
-use neuroute_core::provider::{ConnectionTestResult, ProviderCallContext, ProviderType};
+use neuroute_core::provider::{
+    ConnectionTestResult, DiscoveredModel, ProviderCallContext, ProviderType,
+};
 use neuroute_core::types::ProviderHealthStatus;
 use reqwest::Client;
 use serde_json::Value;
@@ -44,6 +46,13 @@ pub trait ProviderAdapter: Send + Sync + Debug {
         client: &Client,
         ctx: &ProviderCallContext,
     ) -> ConnectionTestResult;
+
+    /// Discovers live upstream models available to this provider credential (`v1.1.0`).
+    async fn discover_models(
+        &self,
+        client: &Client,
+        ctx: &ProviderCallContext,
+    ) -> Result<Vec<DiscoveredModel>, CoreError>;
 }
 
 /// Registry resolving a [`ProviderType`] to its concrete [`ProviderAdapter`].

@@ -1,6 +1,6 @@
 [package]
 name = "neuroute-observability"
-description = "Structured logging and secret redaction for NEUROUTE"
+description = "Structured logging, deep secret/prompt redaction, Prometheus metrics, and OpenTelemetry tracing for NEUROUTE"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,19 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+http.workspace = true
 neuroute-core.workspace = true
+opentelemetry.workspace = true
+opentelemetry-http.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+prometheus.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock.workspace = true

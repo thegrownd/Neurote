@@ -9,9 +9,10 @@ use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use neuroute_auth::{AuthService, AuthServiceConfig, RateLimiter};
 use neuroute_core::failover::{CircuitBreakerConfig, RetryPolicy};
+use neuroute_core::observability::NoopMetricsRecorder;
 use neuroute_core::types::SecretString;
 use neuroute_failover::{CircuitBreakerRegistry, RoutedExecutionService};
-use neuroute_gateway::{build_router, GatewaySecurityOptions, GatewayState};
+use neuroute_gateway::{build_router, GatewaySecurityOptions, GatewayState, ShutdownCoordinator};
 use neuroute_load_balancer::{LatencyTracker, LoadBalancer};
 use neuroute_providers::{MasterKeyRing, ProviderRegistry, ProviderRuntimeService, SsrfPolicy};
 use neuroute_storage::{DatabasePool, PoolConfig};
@@ -123,9 +124,15 @@ async fn end_to_end_phase4_api_keys_rbac_isolation_rate_limits_usage_and_audit()
             usage: usage_svc,
             audit_logs: auth_svc.clone(),
             identity: auth_svc,
+            settings: Arc::new(neuroute_core::settings::InMemorySettingsService::default()),
+            metrics: Arc::new(NoopMetricsRecorder),
+            shutdown: ShutdownCoordinator::default().handle(),
             security: GatewaySecurityOptions {
                 require_api_key: true,
                 session_cookie_secure: false,
+                metrics_enabled: true,
+                metrics_bearer_token: None,
+                dashboard_dir: None,
             },
         },
         2 * 1024 * 1024,
@@ -961,6 +968,77 @@ async fn end_to_end_phase4_api_keys_rbac_isolation_rate_limits_usage_and_audit()
     assert!(!audits_serialized.contains(&raw_key_a));
     assert!(!audits_serialized.contains(&raw_key_b));
     assert!(!audits_serialized.contains(secret_prompt));
+
+    // =========================================================================
+    // 5. Phase 5 Dashboard Support Verification (/api/auth/me, /requests, /monitoring)
+    // =========================================================================
+    let me_cookie = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header("cookie", &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(me_cookie["role"], "org_admin");
+    assert_eq!(me_cookie["csrf_token"], admin_a_csrf);
+
+    let reqs_a = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/requests")
+                    .header("authorization", format!("Bearer {viewer_a_bearer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reqs_a["data"].as_array().unwrap().len(), 3);
+    assert!(!reqs_a.to_string().contains(secret_prompt));
+
+    let reqs_b = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/requests")
+                    .header("authorization", format!("Bearer {admin_b_bearer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reqs_b["data"].as_array().unwrap().len(), 0);
+
+    let mon_a = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/monitoring")
+                    .header("authorization", format!("Bearer {admin_a_bearer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(mon_a["ready"], true);
+    assert_eq!(mon_a["provider_health"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        mon_a["recent_routing_decisions"].as_array().unwrap().len(),
+        3
+    );
+    assert!(!mon_a.to_string().contains(secret_prompt));
 
     db.close().await;
 

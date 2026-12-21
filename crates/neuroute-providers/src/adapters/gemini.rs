@@ -10,7 +10,9 @@ use neuroute_core::chat::{
     MessageContent, MessageRole, TokenUsage, ToolCall, ToolCallDelta,
 };
 use neuroute_core::error::CoreError;
-use neuroute_core::provider::{ConnectionTestResult, ProviderCallContext, ProviderType};
+use neuroute_core::provider::{
+    ConnectionTestResult, DiscoveredModel, ProviderCallContext, ProviderType,
+};
 use neuroute_core::types::ProviderHealthStatus;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -581,5 +583,91 @@ impl ProviderAdapter for GeminiAdapter {
             .await;
 
         build_connection_test_result(ctx.provider_id, "gemini", start, resp).await
+    }
+
+    async fn discover_models(
+        &self,
+        client: &Client,
+        ctx: &ProviderCallContext,
+    ) -> Result<Vec<DiscoveredModel>, CoreError> {
+        #[derive(Debug, Deserialize)]
+        struct GeminiModelsResponse {
+            #[serde(default)]
+            models: Vec<GeminiModelEntry>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GeminiModelEntry {
+            name: String,
+            #[serde(default)]
+            display_name: Option<String>,
+            #[serde(default)]
+            input_token_limit: Option<i64>,
+            #[serde(default)]
+            supported_generation_methods: Vec<String>,
+        }
+
+        let api_key = require_api_key(ctx)?;
+        let prefix = gemini_api_prefix(&ctx.base_url);
+        let endpoint = join_endpoint(&prefix, "/models");
+        let resp = client
+            .get(&endpoint)
+            .header("x-goog-api-key", api_key)
+            .header(UPSTREAM_REQUEST_ID_HEADER, ctx.request_id.as_str())
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error("gemini", &err))?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_upstream_http_status("gemini", status, &body));
+        }
+
+        let parsed: GeminiModelsResponse = serde_json::from_str(&body).map_err(|_| {
+            CoreError::UpstreamError(
+                "Upstream provider 'gemini' returned an invalid models catalog payload.".to_owned(),
+            )
+        })?;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut models = Vec::new();
+        for item in parsed.models {
+            if !item.supported_generation_methods.is_empty()
+                && !item
+                    .supported_generation_methods
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case("generateContent"))
+            {
+                continue;
+            }
+            let raw_id = item
+                .name
+                .trim()
+                .strip_prefix("models/")
+                .unwrap_or(item.name.trim())
+                .to_owned();
+            if raw_id.is_empty() || raw_id.len() > 200 || !seen.insert(raw_id.clone()) {
+                continue;
+            }
+            let display_name = item
+                .display_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| raw_id.clone());
+            models.push(DiscoveredModel {
+                model_identifier: raw_id,
+                display_name,
+                context_window: item.input_token_limit.filter(|&v| v > 0),
+                owned_by: Some("google".to_owned()),
+                already_registered: false,
+            });
+            if models.len() >= 500 {
+                break;
+            }
+        }
+        models.sort_by(|a, b| a.model_identifier.cmp(&b.model_identifier));
+        Ok(models)
     }
 }

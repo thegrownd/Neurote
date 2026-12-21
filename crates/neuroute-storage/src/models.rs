@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use chrono::Utc;
 use neuroute_core::error::CoreError;
 use neuroute_core::model::{
-    ModelCapabilities, ModelFilter, ModelPricingInput, ModelRepository, ModelStatus, ModelView,
-    RegisterModelCommand, ResolvedModelTarget, UpdateModelCommand,
+    ActiveModelPricing, ModelCapabilities, ModelFilter, ModelPricingInput, ModelRepository,
+    ModelStatus, ModelView, RegisterModelCommand, ResolvedModelTarget, UpdateModelCommand,
 };
 use neuroute_core::provider::{AuthType, ProviderStatus, ProviderType};
+use rust_decimal::Decimal;
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -25,10 +26,24 @@ SELECT
     m.context_window,
     m.capabilities,
     m.status,
+    pr.currency AS pricing_currency,
+    pr.input_price_per_million AS pricing_input,
+    pr.output_price_per_million AS pricing_output,
+    pr.effective_from AS pricing_effective_from,
+    pr.source AS pricing_source,
     m.created_at,
     m.updated_at
 FROM models m
 INNER JOIN providers p ON p.id = m.provider_id
+LEFT JOIN LATERAL (
+    SELECT TRIM(currency) AS currency, input_price_per_million, output_price_per_million, effective_from, source
+    FROM model_pricing
+    WHERE model_id = m.id
+      AND effective_from <= NOW()
+      AND (effective_until IS NULL OR effective_until > NOW())
+    ORDER BY effective_from DESC, created_at DESC
+    LIMIT 1
+) pr ON TRUE
 ";
 
 const SELECT_RESOLVED_MODEL: &str = r"
@@ -42,6 +57,11 @@ SELECT
     m.context_window,
     m.capabilities,
     m.status,
+    pr.currency AS pricing_currency,
+    pr.input_price_per_million AS pricing_input,
+    pr.output_price_per_million AS pricing_output,
+    pr.effective_from AS pricing_effective_from,
+    pr.source AS pricing_source,
     m.created_at,
     m.updated_at,
     p.base_url AS provider_base_url,
@@ -50,6 +70,15 @@ SELECT
     p.status AS provider_status
 FROM models m
 INNER JOIN providers p ON p.id = m.provider_id
+LEFT JOIN LATERAL (
+    SELECT TRIM(currency) AS currency, input_price_per_million, output_price_per_million, effective_from, source
+    FROM model_pricing
+    WHERE model_id = m.id
+      AND effective_from <= NOW()
+      AND (effective_until IS NULL OR effective_until > NOW())
+    ORDER BY effective_from DESC, created_at DESC
+    LIMIT 1
+) pr ON TRUE
 ";
 
 fn map_db_err(context: &str, err: sqlx::Error) -> CoreError {
@@ -94,6 +123,34 @@ fn row_to_model_view(row: &PgRow) -> Result<ModelView, CoreError> {
     let capabilities: ModelCapabilities = serde_json::from_value(capabilities_json)
         .map_err(|e| CoreError::Internal(format!("invalid capabilities JSON in DB: {e}")))?;
 
+    let pricing_currency: Option<String> = row
+        .try_get("pricing_currency")
+        .map_err(|e| map_db_err("read pricing_currency", e))?;
+    let active_pricing = match pricing_currency {
+        Some(currency) => {
+            let effective_from: chrono::DateTime<Utc> = row
+                .try_get("pricing_effective_from")
+                .map_err(|e| map_db_err("read pricing_effective_from", e))?;
+            let input_price_per_million: Option<Decimal> = row
+                .try_get("pricing_input")
+                .map_err(|e| map_db_err("read pricing_input", e))?;
+            let output_price_per_million: Option<Decimal> = row
+                .try_get("pricing_output")
+                .map_err(|e| map_db_err("read pricing_output", e))?;
+            let source: Option<String> = row
+                .try_get("pricing_source")
+                .map_err(|e| map_db_err("read pricing_source", e))?;
+            Some(ActiveModelPricing {
+                currency,
+                input_price_per_million,
+                output_price_per_million,
+                effective_from,
+                source,
+            })
+        }
+        None => None,
+    };
+
     Ok(ModelView {
         id: row
             .try_get("id")
@@ -116,6 +173,7 @@ fn row_to_model_view(row: &PgRow) -> Result<ModelView, CoreError> {
             .map_err(|e| map_db_err("read context_window", e))?,
         capabilities,
         status,
+        active_pricing,
         created_at: row
             .try_get("created_at")
             .map_err(|e| map_db_err("read model created_at", e))?,

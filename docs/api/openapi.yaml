@@ -1,0 +1,912 @@
+openapi: 3.1.0
+info:
+  title: NEUROUTE API
+  version: 1.1.0
+  summary: Intelligent AI Model Router & Gateway
+  description: |
+    Unified OpenAI-compatible AI model router and gateway API with deterministic policy-based
+    routing, safe failover, virtual API keys, backend RBAC, honest usage & historical cost
+    accounting, Prometheus metrics, and OpenTelemetry tracing (`NR-SRS-001`).
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local NEUROUTE Gateway
+tags:
+  - name: Operations
+    description: Liveness, readiness, and Prometheus telemetry endpoints
+  - name: Public AI Gateway
+    description: OpenAI-compatible inference and model discovery endpoints
+  - name: Dashboard Authentication
+    description: Cookie + CSRF and bearer session authentication
+  - name: Admin API
+    description: RBAC-protected provider, model, policy, API key, usage, monitoring, and identity APIs
+
+components:
+  securitySchemes:
+    VirtualApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: nrk_...
+      description: Virtual API key issued via POST /api/admin/api-keys
+    AdminBearer:
+      type: http
+      scheme: bearer
+      description: NEUROUTE_ADMIN_BOOTSTRAP_TOKEN or session bearer token
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: neuroute_session
+      description: HttpOnly, SameSite=Lax (and Secure in production) dashboard session cookie. Mutating requests MUST also send X-CSRF-Token.
+    MetricsBearer:
+      type: http
+      scheme: bearer
+      description: Optional bearer token matching NEUROUTE_METRICS_TOKEN
+
+  parameters:
+    RequestIdHeader:
+      name: x-request-id
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 100
+      description: Optional caller correlation ID propagated upstream and echoed back
+    CsrfHeader:
+      name: x-csrf-token
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Required for mutating requests authenticated via SessionCookie
+
+  schemas:
+    ErrorCode:
+      type: string
+      enum:
+        - INVALID_REQUEST
+        - UNAUTHORIZED
+        - FORBIDDEN
+        - MODEL_NOT_FOUND
+        - MODEL_UNAVAILABLE
+        - PROVIDER_UNAVAILABLE
+        - PROVIDER_TIMEOUT
+        - RATE_LIMITED
+        - ROUTING_FAILED
+        - UPSTREAM_ERROR
+        - INTERNAL_ERROR
+
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id, details]
+          properties:
+            code:
+              $ref: "#/components/schemas/ErrorCode"
+            message:
+              type: string
+            request_id:
+              type: string
+            details:
+              type: ["object", "array", "string", "null"]
+
+    CapabilityState:
+      type: string
+      enum: [supported, unsupported, unknown]
+      description: Strict capability state; unknown is never treated as supported.
+
+    ChatMessage:
+      type: object
+      required: [role]
+      properties:
+        role:
+          type: string
+          enum: [system, developer, user, assistant, tool]
+        content:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+            - type: "null"
+        name:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            type: object
+        tool_call_id:
+          type: string
+
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+          example: gpt-4o-mini
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        top_p:
+          type: number
+          minimum: 0
+          maximum: 1
+        max_tokens:
+          type: integer
+          minimum: 1
+        max_completion_tokens:
+          type: integer
+          minimum: 1
+        stream:
+          type: boolean
+          default: false
+        stop:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        tools:
+          type: array
+          items:
+            type: object
+        tool_choice:
+          type: [string, object]
+        response_format:
+          type: object
+        user:
+          type: string
+
+    TokenUsage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+
+    ChatCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          const: chat.completion
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, message]
+            properties:
+              index:
+                type: integer
+              message:
+                $ref: "#/components/schemas/ChatMessage"
+              finish_reason:
+                type: [string, "null"]
+        usage:
+          oneOf:
+            - $ref: "#/components/schemas/TokenUsage"
+            - type: "null"
+
+    ProviderView:
+      type: object
+      description: Secret-free provider representation (never returns raw credentials or ciphertext).
+      required: [id, name, slug, provider_type, base_url, auth_type, timeout_ms, status, has_credential, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        provider_type:
+          type: string
+          enum: [openai, anthropic, gemini, openai_compatible]
+        base_url:
+          type: string
+          format: uri
+        auth_type:
+          type: string
+          enum: [bearer, api_key_header, none]
+        timeout_ms:
+          type: integer
+        status:
+          type: string
+          enum: [active, disabled]
+        has_credential:
+          type: boolean
+        credential_key_version:
+          type: [string, "null"]
+        credential_rotated_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ModelView:
+      type: object
+      required: [id, provider_id, provider_slug, provider_type, model_identifier, display_name, capabilities, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        provider_id:
+          type: string
+          format: uuid
+        provider_slug:
+          type: string
+        provider_type:
+          type: string
+        model_identifier:
+          type: string
+        display_name:
+          type: string
+        context_window:
+          type: [integer, "null"]
+        capabilities:
+          type: object
+          required:
+            - text_input
+            - text_output
+            - image_input
+            - audio_input
+            - audio_output
+            - streaming
+            - tool_calling
+            - structured_output
+          properties:
+            text_input:
+              $ref: "#/components/schemas/CapabilityState"
+            text_output:
+              $ref: "#/components/schemas/CapabilityState"
+            image_input:
+              $ref: "#/components/schemas/CapabilityState"
+            audio_input:
+              $ref: "#/components/schemas/CapabilityState"
+            audio_output:
+              $ref: "#/components/schemas/CapabilityState"
+            streaming:
+              $ref: "#/components/schemas/CapabilityState"
+            tool_calling:
+              $ref: "#/components/schemas/CapabilityState"
+            structured_output:
+              $ref: "#/components/schemas/CapabilityState"
+        status:
+          type: string
+          enum: [enabled, disabled]
+        active_pricing:
+          type: [object, "null"]
+          properties:
+            input_price_per_million:
+              type: string
+            output_price_per_million:
+              type: string
+            currency:
+              type: string
+            effective_from:
+              type: string
+              format: date-time
+
+    RoutingPolicyView:
+      type: object
+      required: [id, organization_id, project_id, name, strategy, fallback_enabled, status, version, rules]
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        strategy:
+          type: string
+          enum: [direct, priority, lowest_cost, lowest_latency, weighted, round_robin, availability_first, capability_match]
+        fallback_enabled:
+          type: boolean
+        status:
+          type: string
+          enum: [active, disabled]
+        version:
+          type: integer
+        rules:
+          type: array
+          items:
+            type: object
+
+    ApiKeyView:
+      type: object
+      description: Hash-only API key metadata; raw key is never returned after initial creation.
+      required: [id, project_id, organization_id, name, key_prefix, scopes, active, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        key_prefix:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        revoked_at:
+          type: [string, "null"]
+          format: date-time
+        last_used_at:
+          type: [string, "null"]
+          format: date-time
+        active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+paths:
+  /health:
+    get:
+      tags: [Operations]
+      summary: Liveness probe
+      description: Confirms HTTP gateway process liveness without querying external dependencies (FR-OBS-005).
+      responses:
+        "200":
+          description: Service process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    const: ok
+                  service:
+                    type: string
+                    const: neuroute
+                  version:
+                    type: string
+
+  /ready:
+    get:
+      tags: [Operations]
+      summary: Readiness probe
+      description: Checks PostgreSQL connectivity and graceful-shutdown drain state (FR-OBS-005, FR-DEPLOY-004).
+      responses:
+        "200":
+          description: Ready to serve traffic
+        "503":
+          description: Not ready (database unavailable or server draining)
+
+  /metrics:
+    get:
+      tags: [Operations]
+      summary: Prometheus metrics exposition
+      description: Exports HTTP, provider latency, routing decisions, failover, active gauges, and usage volume in Prometheus text format 0.0.4 (FR-OBS-002).
+      security:
+        - {}
+        - MetricsBearer: []
+      responses:
+        "200":
+          description: Prometheus text exposition snapshot
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          description: Missing or invalid NEUROUTE_METRICS_TOKEN
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /v1/models:
+    get:
+      tags: [Public AI Gateway]
+      summary: List available models (OpenAI-compatible)
+      security:
+        - VirtualApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
+      responses:
+        "200":
+          description: OpenAI-compatible model list filtered by API key scopes
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /v1/chat/completions:
+    post:
+      tags: [Public AI Gateway]
+      summary: Create chat completion (JSON or incremental SSE stream)
+      security:
+        - VirtualApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
+        - name: x-neuroute-policy
+          in: header
+          schema:
+            type: string
+          description: Optional routing policy ID or name
+        - name: x-neuroute-allow-fallback
+          in: header
+          schema:
+            type: boolean
+          description: Explicit per-request fallback override
+        - name: idempotency-key
+          in: header
+          schema:
+            type: string
+          description: Idempotency key enabling safe retry on side-effecting tool-calling requests
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+      responses:
+        "200":
+          description: "Chat completion JSON response or incremental text/event-stream SSE ending in data: [DONE]"
+          headers:
+            x-request-id:
+              schema:
+                type: string
+            x-neuroute-provider:
+              schema:
+                type: string
+            x-neuroute-model:
+              schema:
+                type: string
+            x-neuroute-model-substituted:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          description: Invalid request or unsupported capability
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "503":
+          description: Provider unavailable or routing failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /api/auth/login:
+    post:
+      tags: [Dashboard Authentication]
+      summary: Authenticate dashboard user and issue HttpOnly session cookie + CSRF token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: Session established
+        "401":
+          description: Invalid credentials
+        "429":
+          description: Login rate limit exceeded
+
+  /api/auth/logout:
+    post:
+      tags: [Dashboard Authentication]
+      summary: Revoke current dashboard session and clear cookie
+      security:
+        - SessionCookie: []
+        - AdminBearer: []
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200":
+          description: Session revoked
+
+  /api/auth/me:
+    get:
+      tags: [Dashboard Authentication]
+      summary: Return current authenticated principal, RBAC permissions, and CSRF token
+      security:
+        - SessionCookie: []
+        - AdminBearer: []
+      responses:
+        "200":
+          description: Current principal metadata
+        "401":
+          description: Not authenticated
+
+  /api/admin/providers:
+    get:
+      tags: [Admin API]
+      summary: List configured AI providers (secret-free)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200":
+          description: Provider list
+    post:
+      tags: [Admin API]
+      summary: Create provider with SSRF validation and AEAD encrypted credentials
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "201":
+          description: Provider created
+
+  /api/admin/providers/{id}:
+    get:
+      tags: [Admin API]
+      summary: Fetch single provider
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Provider view }
+    patch:
+      tags: [Admin API]
+      summary: Update provider metadata or rotate encrypted credential
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Updated provider }
+    delete:
+      tags: [Admin API]
+      summary: Disable or delete provider
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: disable_only
+          in: query
+          schema: { type: boolean, default: false }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Provider disabled or deleted }
+
+  /api/admin/providers/{id}/test:
+    post:
+      tags: [Admin API]
+      summary: Execute live upstream connectivity test and record health event
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Connection test result }
+
+  /api/admin/models:
+    get:
+      tags: [Admin API]
+      summary: List registered models with active historical pricing
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Model list }
+    post:
+      tags: [Admin API]
+      summary: Register model capabilities and optional initial historical pricing
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "201": { description: Model registered }
+
+  /api/admin/models/{id}:
+    patch:
+      tags: [Admin API]
+      summary: Update model capabilities/status or append immutable new pricing revision
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Model updated }
+
+  /api/admin/routing-policies:
+    get:
+      tags: [Admin API]
+      summary: List organization-scoped routing policies
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Routing policies }
+    post:
+      tags: [Admin API]
+      summary: Create deterministic routing policy
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "201": { description: Policy created }
+
+  /api/admin/routing-policies/{id}:
+    patch:
+      tags: [Admin API]
+      summary: Update routing policy (increments version)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Policy updated }
+
+  /api/admin/api-keys:
+    get:
+      tags: [Admin API]
+      summary: List virtual API keys (prefix/metadata only; never returns hashes or raw keys)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: API key list }
+    post:
+      tags: [Admin API]
+      summary: Create virtual API key (returns plaintext key ONCE)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "201": { description: Created API key with one-time raw key }
+
+  /api/admin/api-keys/{id}:
+    delete:
+      tags: [Admin API]
+      summary: Revoke virtual API key immediately
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/CsrfHeader"
+      responses:
+        "200": { description: Revoked API key }
+
+  /api/admin/usage:
+    get:
+      tags: [Admin API]
+      summary: Query honest token usage and cost report (JSON or CSV)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, csv], default: json }
+      responses:
+        "200": { description: Usage summary and records }
+
+  /api/admin/requests:
+    get:
+      tags: [Admin API]
+      summary: List metadata-only request logs (zero prompt or response bodies)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Request log list }
+
+  /api/admin/monitoring:
+    get:
+      tags: [Admin API]
+      summary: Fetch live provider health, routing decision traces, and failover events
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Monitoring snapshot }
+
+  /api/admin/audit-logs:
+    get:
+      tags: [Admin API]
+      summary: Query redacted administrative audit trail
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Audit log list }
+
+  /api/admin/organizations:
+    get:
+      tags: [Admin API]
+      summary: List organizations visible to principal
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Organizations }
+    post:
+      tags: [Admin API]
+      summary: Create organization (System Administrator only)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "201": { description: Organization created }
+
+  /api/admin/organizations/{org_id}/members:
+    post:
+      tags: [Admin API]
+      summary: Assign or update user RBAC role in an organization
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: org_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Membership updated }
+
+  /api/admin/projects:
+    get:
+      tags: [Admin API]
+      summary: List projects visible to principal
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Projects }
+    post:
+      tags: [Admin API]
+      summary: Create project within an authorized organization
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "201": { description: Project created }
+
+  /api/admin/users:
+    get:
+      tags: [Admin API]
+      summary: List users visible to principal
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Users }
+    post:
+      tags: [Admin API]
+      summary: Create user account with Argon2id password hash
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "201": { description: User created }
+
+  /api/auth/setup-status:
+    get:
+      tags: [Dashboard Authentication]
+      summary: Check whether initial first-run System Administrator setup is required
+      responses:
+        "200": { description: Setup status (`setup_required` boolean) }
+
+  /api/auth/setup:
+    post:
+      tags: [Dashboard Authentication]
+      summary: Atomically create the first System Administrator when zero users exist (locks permanently after completion)
+      responses:
+        "201": { description: Initial administrator created and signed in with HttpOnly session cookie + CSRF token }
+        "409": { description: Initial setup has already been completed }
+
+  /api/admin/providers/{id}/discover-models:
+    post:
+      tags: [Admin API]
+      summary: Discover live upstream models from a configured provider via its SSRF-safe adapter
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Discovered upstream models annotated with `already_registered` }
+
+  /api/admin/models/batch:
+    post:
+      tags: [Admin API]
+      summary: Batch-register up to 100 models in a single idempotent request
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Batch registration summary (`created`, `skipped`, `failed`) }
+
+  /api/admin/playground/chat:
+    post:
+      tags: [Admin API]
+      summary: Execute a live non-streaming or SSE streaming test prompt through the production routing pipeline (zero prompt persistence)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: OpenAI-compatible JSON completion or `text/event-stream` SSE response }
+
+  /api/admin/settings:
+    get:
+      tags: [Admin API]
+      summary: Read live hot-reloadable soft-coded gateway runtime settings
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Current live `RuntimeSettings` }
+    patch:
+      tags: [Admin API]
+      summary: Persist and immediately hot-reload non-secret gateway runtime settings (System Administrator only)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Updated and active `RuntimeSettings` }
+
+  /api/admin/config/export:
+    get:
+      tags: [Admin API]
+      summary: Export a portable, strictly secret-free JSON configuration bundle (providers metadata without keys, models, policies, runtime settings)
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: Secret-free `ConfigBundle` (`neuroute.config.v1`) }
+
+  /api/admin/config/import:
+    post:
+      tags: [Admin API]
+      summary: Validate (`dry_run`) or import a portable secret-free `ConfigBundle`
+      security: [{ AdminBearer: [] }, { SessionCookie: [] }]
+      responses:
+        "200": { description: `ImportConfigReport` with counts and warnings }

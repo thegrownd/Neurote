@@ -1,0 +1,19 @@
+# NEUROUTE RustSec Cargo Audit Configuration (NR-SRS-001 AC-048)
+#
+# Both ignored advisories belong strictly to DISABLED optional drivers (`sqlx-mysql` and
+# `sqlx-sqlite`) declared in `sqlx 0.8.6`. NEUROUTE configures `sqlx` with
+# `default-features = false` and enables ONLY the PostgreSQL driver (`postgres`).
+#
+# Verified via:
+#   cargo tree --target all -e all -i rsa             -> (empty: never compiled)
+#   cargo tree --target all -e all -i libsqlite3-sys  -> (empty: never compiled)
+#
+# Re-evaluate upon upgrading to `sqlx 0.9+` when optional driver metadata is updated.
+
+[advisories]
+ignore = [
+    # rsa 0.9.10 — pulled solely by uncompiled optional `sqlx-mysql` in Cargo.lock
+    "RUSTSEC-2023-0071",
+    # libsqlite3-sys 0.30.1 — pulled solely by uncompiled optional `sqlx-sqlite` in Cargo.lock
+    "RUSTSEC-2026-0459",
+]

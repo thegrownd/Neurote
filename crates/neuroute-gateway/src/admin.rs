@@ -11,17 +11,26 @@ use neuroute_core::auth::{
     ApiKeyFilter, ApiKeyView, AuthPrincipal, CreateApiKeyCommand, CreateOrganizationCommand,
     CreateProjectCommand, CreateUserCommand, Permission, UpsertOrganizationMemberCommand,
 };
+use neuroute_core::chat::ChatCompletionRequest;
 use neuroute_core::error::CoreError;
-use neuroute_core::model::{ModelFilter, ModelStatus, RegisterModelCommand, UpdateModelCommand};
+use neuroute_core::model::{
+    BatchRegisterModelsCommand, ModelFilter, ModelPricingInput, ModelStatus, RegisterModelCommand,
+    UpdateModelCommand,
+};
 use neuroute_core::provider::{
     AuthType, CreateProviderCommand, DeleteProviderOutcome, ProviderStatus, ProviderType,
     UpdateProviderCommand,
 };
 use neuroute_core::routing::{
-    CreateRoutingPolicyCommand, UpdateRoutingPolicyCommand, DEFAULT_ORG_ID, DEFAULT_PROJECT_ID,
+    CreateRoutingPolicyCommand, RequestRoutingOptions, RoutingPolicyRuleInput,
+    UpdateRoutingPolicyCommand, DEFAULT_ORG_ID, DEFAULT_PROJECT_ID,
+};
+use neuroute_core::settings::{
+    ConfigBundle, ImportConfigCommand, ImportConfigReport, ModelBundleItem, ProviderBundleItem,
+    RoutingPolicyBundleItem, RuntimeSettingsBundle, UpdateRuntimeSettingsCommand,
 };
 use neuroute_core::types::{RequestId, SecretString};
-use neuroute_core::usage::UsageFilter;
+use neuroute_core::usage::{MonitoringSnapshot, RequestLogFilter, UsageFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -168,6 +177,41 @@ pub struct AuditLogsQuery {
 pub struct OrgScopeQuery {
     #[serde(default)]
     pub organization_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RequestLogsQuery {
+    #[serde(default)]
+    pub organization_id: Option<Uuid>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MonitoringQuery {
+    #[serde(default)]
+    pub organization_id: Option<Uuid>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct MonitoringResponse {
+    service_version: String,
+    ready: bool,
+    database: neuroute_core::health::DependencyCheck,
+    #[serde(flatten)]
+    snapshot: MonitoringSnapshot,
 }
 
 fn authorize_or_err(
@@ -906,6 +950,71 @@ pub async fn get_usage(
     Ok((StatusCode::OK, Json(report)).into_response())
 }
 
+/// `GET /api/admin/requests` (`AC-035` — metadata-only request logs, zero prompts/bodies, org-isolated)
+pub async fn list_request_logs(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(query): Query<RequestLogsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let org_scope = resolve_org_filter(
+        &state,
+        &principal,
+        Permission::UsageRead,
+        query.organization_id,
+        &request_id,
+    )?;
+
+    let data = state
+        .usage
+        .list_request_logs(&RequestLogFilter {
+            organization_id: org_scope,
+            project_id: query.project_id,
+            provider_id: query.provider_id,
+            status: query.status.filter(|s| !s.trim().is_empty()),
+            request_id: query.request_id.filter(|s| !s.trim().is_empty()),
+            limit: query.limit.unwrap_or(100),
+            offset: query.offset.unwrap_or(0),
+        })
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+
+    Ok((StatusCode::OK, Json(ListResponse { data })))
+}
+
+/// `GET /api/admin/monitoring` (`AC-036` — live health, provider telemetry, routing traces, failovers)
+pub async fn get_monitoring(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(query): Query<MonitoringQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let org_scope = resolve_org_filter(
+        &state,
+        &principal,
+        Permission::ProvidersRead,
+        query.organization_id,
+        &request_id,
+    )?;
+
+    let readiness = state.readiness.check_readiness().await;
+    let snapshot = state
+        .usage
+        .get_monitoring_snapshot(org_scope, query.limit.unwrap_or(25))
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+
+    Ok((
+        StatusCode::OK,
+        Json(MonitoringResponse {
+            service_version: state.service_version,
+            ready: readiness.ready,
+            database: readiness.database,
+            snapshot,
+        }),
+    ))
+}
+
 /// `GET /api/admin/audit-logs` (`NR-SRS-001 §8.3`, `AC-029` — org-isolated, secret-free)
 pub async fn list_audit_logs(
     State(state): State<GatewayState>,
@@ -1174,4 +1283,608 @@ pub async fn upsert_organization_member(
         .await;
 
     Ok((StatusCode::OK, Json(member)))
+}
+
+// ============================================================================
+// v1.1.0 Soft-Code & Plug-and-Play Endpoints
+// ============================================================================
+
+/// `POST /api/admin/providers/{id}/discover-models` — Live SSRF-safe model discovery (`v1.1.0`).
+pub async fn discover_provider_models(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_or_err(
+        &state,
+        &principal,
+        Permission::ProvidersTest,
+        None,
+        &request_id,
+    )?;
+
+    let result = state
+        .providers
+        .discover_provider_models(id, &request_id)
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+
+    state
+        .audit_logs
+        .record_audit(
+            &principal,
+            principal.organization_id,
+            "provider.discover_models",
+            "provider",
+            Some(id),
+            json!({
+                "provider_type": result.provider_type,
+                "discovered_count": result.models.len(),
+            }),
+        )
+        .await;
+
+    Ok((StatusCode::OK, Json(result)))
+}
+
+/// `POST /api/admin/models/batch` — Batch 1-click model catalog import (`v1.1.0`).
+pub async fn batch_register_models(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+    payload: Result<Json<BatchRegisterModelsCommand>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_or_err(
+        &state,
+        &principal,
+        Permission::ModelsWrite,
+        None,
+        &request_id,
+    )?;
+
+    let command = extract_json(payload, &request_id)?;
+    let summary = state
+        .models
+        .batch_register_models(command)
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+
+    state
+        .audit_logs
+        .record_audit(
+            &principal,
+            principal.organization_id,
+            "model.batch_register",
+            "model",
+            None,
+            json!({
+                "created_count": summary.created.len(),
+                "skipped_count": summary.skipped.len(),
+                "failed_count": summary.failed.len(),
+            }),
+        )
+        .await;
+
+    Ok((StatusCode::OK, Json(summary)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlaygroundChatPayload {
+    #[serde(flatten)]
+    pub request: ChatCompletionRequest,
+    #[serde(default)]
+    pub routing_policy: Option<String>,
+    #[serde(default)]
+    pub allow_fallback: Option<bool>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+}
+
+/// `POST /api/admin/playground/chat` — Session-authenticated in-app Live Chat Playground (`v1.1.0`).
+///
+/// Reuses the exact production routing, failover, and SSE pass-through pipeline while strictly
+/// preserving `NFR-PRIV-001` (zero prompt or completion body persistence/logging).
+pub async fn playground_chat(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+    payload: Result<Json<PlaygroundChatPayload>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    authorize_or_err(
+        &state,
+        &principal,
+        Permission::PlaygroundUse,
+        None,
+        &request_id,
+    )?;
+
+    let input = extract_json(payload, &request_id)?;
+    let (project_id, org_id) = if let Some(pid) = input.project_id {
+        let project = state
+            .identity
+            .get_project(pid)
+            .await
+            .map_err(|err| ApiError::new(err, request_id.clone()))?
+            .ok_or_else(|| {
+                ApiError::new(
+                    CoreError::NotFound(format!("Project '{pid}' was not found.")),
+                    request_id.clone(),
+                )
+            })?;
+        authorize_or_err(
+            &state,
+            &principal,
+            Permission::PlaygroundUse,
+            Some(project.organization_id),
+            &request_id,
+        )?;
+        (project.id, project.organization_id)
+    } else {
+        (
+            DEFAULT_PROJECT_ID,
+            principal.organization_id.unwrap_or(DEFAULT_ORG_ID),
+        )
+    };
+
+    let policy_ref = input
+        .routing_policy
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let routing_opts = RequestRoutingOptions {
+        organization_id: Some(org_id),
+        project_id: Some(project_id),
+        api_key_id: None,
+        policy_ref,
+        allow_fallback: input.allow_fallback,
+        idempotency_key: None,
+        allowed_providers: None,
+        allowed_models: None,
+        excluded_providers: None,
+    };
+
+    if input.request.stream {
+        let routed = state
+            .chat
+            .chat_completion_stream(&request_id, input.request, routing_opts)
+            .await
+            .map_err(|err| ApiError::new(err, request_id.clone()))?;
+
+        let mut resp =
+            crate::v1::build_sse_response(routed.stream, request_id, state.shutdown.clone());
+        crate::v1::attach_routing_headers(
+            &mut resp,
+            &routed.provider_slug,
+            &routed.model_identifier,
+            routed.model_substituted,
+        );
+        return Ok(resp);
+    }
+
+    let routed = state
+        .chat
+        .chat_completion(&request_id, input.request, routing_opts)
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+
+    let mut resp = (StatusCode::OK, Json(routed.response)).into_response();
+    crate::v1::attach_routing_headers(
+        &mut resp,
+        &routed.provider_slug,
+        &routed.model_identifier,
+        routed.model_substituted,
+    );
+    Ok(resp)
+}
+
+/// `GET /api/admin/settings` — Returns current hot-reloadable soft-coded runtime settings (`v1.1.0`).
+pub async fn get_settings(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_or_err(
+        &state,
+        &principal,
+        Permission::SettingsRead,
+        None,
+        &request_id,
+    )?;
+
+    let settings = state.settings.get_live_settings();
+    Ok((StatusCode::OK, Json(settings)))
+}
+
+/// `PATCH /api/admin/settings` — Persists and live hot-reloads soft-coded runtime settings (`v1.1.0`).
+pub async fn update_settings(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+    payload: Result<Json<UpdateRuntimeSettingsCommand>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_or_err(
+        &state,
+        &principal,
+        Permission::SettingsWrite,
+        None,
+        &request_id,
+    )?;
+
+    let command = extract_json(payload, &request_id)?;
+    let updated = state
+        .settings
+        .update_settings(command, principal.actor_user_id)
+        .await
+        .map_err(|err| ApiError::new(err, request_id))?;
+
+    state
+        .audit_logs
+        .record_audit(
+            &principal,
+            principal.organization_id,
+            "settings.update",
+            "gateway_settings",
+            None,
+            json!({
+                "gateway_display_name": updated.gateway_display_name,
+                "public_base_url": updated.public_base_url,
+                "default_routing_policy_id": updated.default_routing_policy_id,
+                "default_api_key_rpm": updated.default_api_key_rpm,
+                "login_rate_limit_rpm": updated.login_rate_limit_rpm,
+                "retry_max_attempts": updated.retry_max_attempts,
+                "cb_failure_threshold": updated.cb_failure_threshold,
+                "cb_open_duration_secs": updated.cb_open_duration_secs,
+                "provider_max_concurrency": updated.provider_max_concurrency,
+            }),
+        )
+        .await;
+
+    Ok((StatusCode::OK, Json(updated)))
+}
+
+const CONFIG_BUNDLE_SCHEMA_VERSION: &str = "neuroute.config.v1";
+
+/// `GET /api/admin/config/export` — Exports a portable, strictly secret-free JSON configuration
+/// bundle containing provider metadata (NO API keys), models & pricing, routing policies, and
+/// runtime settings (`v1.1.0`, `NFR-SEC-002`).
+pub async fn export_config(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_or_err(
+        &state,
+        &principal,
+        Permission::SettingsWrite,
+        None,
+        &request_id,
+    )?;
+
+    let providers = state
+        .providers
+        .list_providers()
+        .await
+        .map_err(|err| ApiError::new(err, request_id.clone()))?;
+    let models = state
+        .models
+        .list_models(&ModelFilter::default())
+        .await
+        .map_err(|err| ApiError::new(err, request_id.clone()))?;
+    let policies = state
+        .routing_policies
+        .list_policies(None)
+        .await
+        .map_err(|err| ApiError::new(err, request_id.clone()))?;
+    let settings = state.settings.get_live_settings();
+
+    let default_policy_name = settings.default_routing_policy_id.and_then(|pid| {
+        policies
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.name.clone())
+    });
+
+    let bundle = ConfigBundle {
+        schema_version: CONFIG_BUNDLE_SCHEMA_VERSION.to_owned(),
+        exported_at: Utc::now(),
+        settings: Some(RuntimeSettingsBundle {
+            gateway_display_name: settings.gateway_display_name,
+            public_base_url: settings.public_base_url,
+            default_routing_policy_name: default_policy_name,
+            default_api_key_rpm: settings.default_api_key_rpm,
+            login_rate_limit_rpm: settings.login_rate_limit_rpm,
+            retry_max_attempts: settings.retry_max_attempts,
+            retry_initial_backoff_ms: settings.retry_initial_backoff_ms,
+            retry_max_backoff_ms: settings.retry_max_backoff_ms,
+            cb_failure_threshold: settings.cb_failure_threshold,
+            cb_open_duration_secs: settings.cb_open_duration_secs,
+            cb_half_open_max_probes: settings.cb_half_open_max_probes,
+            provider_max_concurrency: settings.provider_max_concurrency,
+        }),
+        providers: providers
+            .into_iter()
+            .map(|p| ProviderBundleItem {
+                name: p.name,
+                slug: p.slug,
+                provider_type: p.provider_type,
+                base_url: p.base_url,
+                auth_type: p.auth_type,
+                timeout_ms: p.timeout_ms,
+                status: p.status,
+            })
+            .collect(),
+        models: models
+            .into_iter()
+            .map(|m| ModelBundleItem {
+                provider_slug: m.provider_slug,
+                model_identifier: m.model_identifier,
+                display_name: m.display_name,
+                context_window: m.context_window,
+                capabilities: m.capabilities,
+                status: m.status,
+                pricing: m.active_pricing.map(|ap| ModelPricingInput {
+                    currency: ap.currency,
+                    input_price_per_million: ap.input_price_per_million,
+                    output_price_per_million: ap.output_price_per_million,
+                    effective_from: None,
+                    source: ap.source,
+                }),
+            })
+            .collect(),
+        routing_policies: policies
+            .into_iter()
+            .map(|p| RoutingPolicyBundleItem {
+                name: p.name,
+                strategy: p.strategy,
+                fallback_enabled: p.fallback_enabled,
+                status: p.status,
+                rules: p
+                    .rules
+                    .into_iter()
+                    .map(|r| RoutingPolicyRuleInput {
+                        priority: r.priority,
+                        rule_type: r.rule_type,
+                        conditions: r.conditions,
+                        actions: r.actions,
+                        enabled: r.enabled,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+
+    Ok((StatusCode::OK, Json(bundle)))
+}
+
+/// `POST /api/admin/config/import` — Validates and imports a portable secret-free [`ConfigBundle`]
+/// with optional `dry_run` preview (`v1.1.0`).
+pub async fn import_config(
+    State(state): State<GatewayState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(principal): Extension<AuthPrincipal>,
+    payload: Result<Json<ImportConfigCommand>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    authorize_or_err(
+        &state,
+        &principal,
+        Permission::SettingsWrite,
+        None,
+        &request_id,
+    )?;
+
+    let command = extract_json(payload, &request_id)?;
+    if command.bundle.schema_version != CONFIG_BUNDLE_SCHEMA_VERSION {
+        return Err(ApiError::new(
+            CoreError::InvalidRequest(format!(
+                "Unsupported config bundle schema_version '{}': expected '{CONFIG_BUNDLE_SCHEMA_VERSION}'.",
+                command.bundle.schema_version
+            )),
+            request_id,
+        ));
+    }
+
+    let mut report = ImportConfigReport {
+        dry_run: command.dry_run,
+        ..ImportConfigReport::default()
+    };
+
+    let existing_providers = state
+        .providers
+        .list_providers()
+        .await
+        .map_err(|err| ApiError::new(err, request_id.clone()))?;
+    let mut provider_ids_by_slug: std::collections::HashMap<String, Uuid> = existing_providers
+        .into_iter()
+        .map(|p| (p.slug.to_ascii_lowercase(), p.id))
+        .collect();
+
+    for p in &command.bundle.providers {
+        let slug_key = p.slug.trim().to_ascii_lowercase();
+        if provider_ids_by_slug.contains_key(&slug_key) {
+            report.providers_skipped += 1;
+            continue;
+        }
+        if p.auth_type != AuthType::None {
+            report.providers_skipped += 1;
+            report.warnings.push(format!(
+                "Provider '{}' ({}) requires an API key and was not auto-created. Connect it in Providers first, then re-import to attach its models.",
+                p.slug, p.provider_type
+            ));
+            continue;
+        }
+        if command.dry_run {
+            report.providers_created += 1;
+            provider_ids_by_slug.insert(slug_key, Uuid::nil());
+        } else {
+            let created = state
+                .providers
+                .create_provider(CreateProviderCommand {
+                    name: p.name.clone(),
+                    slug: p.slug.clone(),
+                    provider_type: p.provider_type,
+                    base_url: Some(p.base_url.clone()),
+                    auth_type: Some(AuthType::None),
+                    timeout_ms: Some(p.timeout_ms),
+                    status: p.status,
+                    credential_name: None,
+                    api_key: None,
+                })
+                .await
+                .map_err(|err| ApiError::new(err, request_id.clone()))?;
+            provider_ids_by_slug.insert(slug_key, created.id);
+            report.providers_created += 1;
+        }
+    }
+
+    let existing_models = state
+        .models
+        .list_models(&ModelFilter::default())
+        .await
+        .map_err(|err| ApiError::new(err, request_id.clone()))?;
+    let existing_model_keys: std::collections::HashSet<(String, String)> = existing_models
+        .into_iter()
+        .map(|m| {
+            (
+                m.provider_slug.to_ascii_lowercase(),
+                m.model_identifier.to_ascii_lowercase(),
+            )
+        })
+        .collect();
+
+    for m in &command.bundle.models {
+        let slug_key = m.provider_slug.trim().to_ascii_lowercase();
+        let model_key = m.model_identifier.trim().to_ascii_lowercase();
+        if existing_model_keys.contains(&(slug_key.clone(), model_key)) {
+            report.models_skipped += 1;
+            continue;
+        }
+        let Some(&provider_id) = provider_ids_by_slug.get(&slug_key) else {
+            report.models_skipped += 1;
+            report.warnings.push(format!(
+                "Model '{}' skipped because provider '{}' is not configured on this instance yet.",
+                m.model_identifier, m.provider_slug
+            ));
+            continue;
+        };
+        if command.dry_run {
+            report.models_created += 1;
+        } else {
+            state
+                .models
+                .register_model(RegisterModelCommand {
+                    provider_id,
+                    model_identifier: m.model_identifier.clone(),
+                    display_name: m.display_name.clone(),
+                    context_window: m.context_window,
+                    capabilities: m.capabilities.clone(),
+                    status: m.status,
+                    pricing: m.pricing.clone(),
+                })
+                .await
+                .map_err(|err| ApiError::new(err, request_id.clone()))?;
+            report.models_created += 1;
+        }
+    }
+
+    let existing_policies = state
+        .routing_policies
+        .list_policies(None)
+        .await
+        .map_err(|err| ApiError::new(err, request_id.clone()))?;
+    let mut policy_ids_by_name: std::collections::HashMap<String, Uuid> = existing_policies
+        .into_iter()
+        .map(|p| (p.name.to_ascii_lowercase(), p.id))
+        .collect();
+
+    for policy in &command.bundle.routing_policies {
+        let name_key = policy.name.trim().to_ascii_lowercase();
+        if policy_ids_by_name.contains_key(&name_key) {
+            report.policies_skipped += 1;
+            continue;
+        }
+        if command.dry_run {
+            report.policies_created += 1;
+            policy_ids_by_name.insert(name_key, Uuid::nil());
+        } else {
+            let created = state
+                .routing_policies
+                .create_policy(CreateRoutingPolicyCommand {
+                    project_id: Some(DEFAULT_PROJECT_ID),
+                    name: policy.name.clone(),
+                    strategy: policy.strategy,
+                    fallback_enabled: policy.fallback_enabled,
+                    status: policy.status,
+                    rules: policy.rules.clone(),
+                })
+                .await
+                .map_err(|err| ApiError::new(err, request_id.clone()))?;
+            policy_ids_by_name.insert(name_key, created.id);
+            report.policies_created += 1;
+        }
+    }
+
+    if let Some(ref bundle_settings) = command.bundle.settings {
+        let resolved_default_policy_id = bundle_settings
+            .default_routing_policy_name
+            .as_deref()
+            .and_then(|name| {
+                policy_ids_by_name
+                    .get(&name.trim().to_ascii_lowercase())
+                    .copied()
+            })
+            .filter(|id| !id.is_nil());
+
+        let patch = UpdateRuntimeSettingsCommand {
+            gateway_display_name: Some(bundle_settings.gateway_display_name.clone()),
+            public_base_url: Some(bundle_settings.public_base_url.clone()),
+            default_routing_policy_id: Some(resolved_default_policy_id),
+            default_api_key_rpm: Some(bundle_settings.default_api_key_rpm),
+            login_rate_limit_rpm: Some(bundle_settings.login_rate_limit_rpm),
+            retry_max_attempts: Some(bundle_settings.retry_max_attempts),
+            retry_initial_backoff_ms: Some(bundle_settings.retry_initial_backoff_ms),
+            retry_max_backoff_ms: Some(bundle_settings.retry_max_backoff_ms),
+            cb_failure_threshold: Some(bundle_settings.cb_failure_threshold),
+            cb_open_duration_secs: Some(bundle_settings.cb_open_duration_secs),
+            cb_half_open_max_probes: Some(bundle_settings.cb_half_open_max_probes),
+            provider_max_concurrency: Some(bundle_settings.provider_max_concurrency),
+        };
+
+        // Always validate the resulting settings even in dry_run mode.
+        let current = state.settings.get_live_settings();
+        let _ = current
+            .apply_patch(&patch, principal.actor_user_id)
+            .map_err(|err| ApiError::new(err, request_id.clone()))?;
+
+        if !command.dry_run {
+            let _ = state
+                .settings
+                .update_settings(patch, principal.actor_user_id)
+                .await
+                .map_err(|err| ApiError::new(err, request_id.clone()))?;
+        }
+        report.settings_updated = true;
+    }
+
+    if !command.dry_run {
+        state
+            .audit_logs
+            .record_audit(
+                &principal,
+                principal.organization_id,
+                "config.import",
+                "config_bundle",
+                None,
+                json!({
+                    "providers_created": report.providers_created,
+                    "models_created": report.models_created,
+                    "policies_created": report.policies_created,
+                    "settings_updated": report.settings_updated,
+                    "warning_count": report.warnings.len(),
+                }),
+            )
+            .await;
+    }
+
+    Ok((StatusCode::OK, Json(report)))
 }

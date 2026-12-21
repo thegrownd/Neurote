@@ -50,6 +50,10 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-neuroute}:${POSTGRES_PASSWORD:-neuroute_dev_password}@postgres:5432/${POSTGRES_DB:-neuroute}
       NEUROUTE_LOG_LEVEL: ${NEUROUTE_LOG_LEVEL:-info}
       NEUROUTE_MASTER_KEY_FILE: /run/secrets/master-key
+      # Allow local HTTP/Ollama/vLLM endpoints in local development compose (strictly blocked in production compose)
+      NEUROUTE_SSRF_ALLOW_HTTP: ${NEUROUTE_SSRF_ALLOW_HTTP:-true}
+      NEUROUTE_SSRF_ALLOW_PRIVATE_NETWORKS: ${NEUROUTE_SSRF_ALLOW_PRIVATE_NETWORKS:-true}
+      # Soft-code first-run setup: create your first System Administrator directly in the Dashboard UI on first launch.
     ports:
       - "${NEUROUTE_PORT:-8080}:8080"
     volumes:
@@ -60,6 +64,23 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+
+  dashboard:
+    build:
+      context: ./apps/dashboard
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "${NEUROUTE_DASHBOARD_PORT:-3000}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
 
 volumes:
   neuroute_pgdata:

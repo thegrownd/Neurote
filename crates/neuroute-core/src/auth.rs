@@ -90,6 +90,9 @@ pub enum Permission {
     ProjectsWrite,
     UsersRead,
     UsersWrite,
+    SettingsRead,
+    SettingsWrite,
+    PlaygroundUse,
 }
 
 impl Permission {
@@ -113,6 +116,9 @@ impl Permission {
             Self::ProjectsWrite => "projects:write",
             Self::UsersRead => "users:read",
             Self::UsersWrite => "users:write",
+            Self::SettingsRead => "settings:read",
+            Self::SettingsWrite => "settings:write",
+            Self::PlaygroundUse => "playground:use",
         }
     }
 }
@@ -140,6 +146,7 @@ pub struct AuthPrincipal {
     pub project_id: Option<Uuid>,
     pub api_key_id: Option<Uuid>,
     pub session_id: Option<Uuid>,
+    pub csrf_token: Option<String>,
     pub scopes: Vec<String>,
     pub ip_address: Option<String>,
 }
@@ -157,6 +164,7 @@ impl AuthPrincipal {
             project_id: None,
             api_key_id: None,
             session_id: None,
+            csrf_token: None,
             scopes: vec![],
             ip_address,
         }
@@ -425,6 +433,36 @@ pub struct LoginResult {
     pub memberships: Vec<OrganizationMemberView>,
 }
 
+/// Public setup-state payload (`GET /api/auth/setup-status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupStatus {
+    pub setup_required: bool,
+}
+
+/// First-run initial System Administrator creation payload (`POST /api/auth/setup`).
+#[derive(Clone, Deserialize)]
+pub struct FirstRunSetupCommand {
+    pub email: String,
+    pub password: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub organization_name: Option<String>,
+    #[serde(default)]
+    pub gateway_display_name: Option<String>,
+}
+
+impl fmt::Debug for FirstRunSetupCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FirstRunSetupCommand")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("display_name", &self.display_name)
+            .field("organization_name", &self.organization_name)
+            .field("gateway_display_name", &self.gateway_display_name)
+            .finish()
+    }
+}
+
 /// Storage abstraction for Virtual API Keys (`api_keys`).
 #[async_trait]
 pub trait ApiKeyRepository: Send + Sync + fmt::Debug {
@@ -533,4 +571,19 @@ pub trait AuthRepository: Send + Sync + fmt::Debug {
     ) -> Result<Option<SessionRecord>, CoreError>;
 
     async fn revoke_session(&self, id: Uuid) -> Result<(), CoreError>;
+
+    /// Counts total persisted users (used by atomic first-run setup detection).
+    async fn count_users(&self) -> Result<i64, CoreError>;
+
+    /// Atomically creates the very first System Administrator user ONLY when zero users exist.
+    ///
+    /// Returns [`CoreError::Conflict`] if any user already exists.
+    async fn bootstrap_first_admin_user(
+        &self,
+        id: Uuid,
+        email: &str,
+        password_hash: &str,
+        display_name: &str,
+        default_org_name: Option<&str>,
+    ) -> Result<UserView, CoreError>;
 }

@@ -16,6 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 dotenvy.workspace = true
 neuroute-auth.workspace = true
@@ -30,15 +31,18 @@ neuroute-storage.workspace = true
 neuroute-usage.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+reqwest.workspace = true
 rust_decimal.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+tempfile.workspace = true
 tower.workspace = true
 url.workspace = true
-uuid.workspace = true
 wiremock.workspace = true

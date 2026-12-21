@@ -295,6 +295,31 @@ pub struct ConnectionTestResult {
     pub checked_at: DateTime<Utc>,
 }
 
+/// Single model candidate returned by upstream live model discovery (`v1.1.0`).
+///
+/// Discovered models never fabricate unverified capabilities; callers inspect and confirm
+/// capabilities before registering them (`FR-MOD-002`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub model_identifier: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub context_window: Option<i64>,
+    #[serde(default)]
+    pub owned_by: Option<String>,
+    #[serde(default)]
+    pub already_registered: bool,
+}
+
+/// Result of live upstream model discovery for a provider (`POST /api/admin/providers/{id}/discover-models`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDiscoveryResult {
+    pub provider_id: Uuid,
+    pub provider_type: ProviderType,
+    pub discovered_at: DateTime<Utc>,
+    pub models: Vec<DiscoveredModel>,
+}
+
 /// Event row persisted in `provider_health_events` (`FR-PROV-005`).
 #[derive(Debug, Clone)]
 pub struct NewProviderHealthEvent {

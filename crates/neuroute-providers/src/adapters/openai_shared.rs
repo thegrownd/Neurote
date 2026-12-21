@@ -6,7 +6,9 @@ use neuroute_core::chat::{
     ChatChunkStream, ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse,
 };
 use neuroute_core::error::CoreError;
-use neuroute_core::provider::{AuthType, ConnectionTestResult, ProviderCallContext};
+use neuroute_core::provider::{
+    AuthType, ConnectionTestResult, DiscoveredModel, ProviderCallContext,
+};
 use reqwest::{Client, RequestBuilder};
 use serde::Serialize;
 
@@ -234,4 +236,69 @@ pub(crate) async fn execute_connection_test(
         req_builder.send().await,
     )
     .await
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OpenAiModelsListResponse {
+    #[serde(default)]
+    data: Vec<OpenAiModelEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OpenAiModelEntry {
+    id: String,
+    #[serde(default)]
+    owned_by: Option<String>,
+    #[serde(default, alias = "context_length", alias = "max_model_len")]
+    context_window: Option<i64>,
+}
+
+pub(crate) async fn execute_discover_models(
+    client: &Client,
+    ctx: &ProviderCallContext,
+    provider_label: &str,
+    allow_none_auth: bool,
+) -> Result<Vec<DiscoveredModel>, CoreError> {
+    let endpoint = join_endpoint(&ctx.base_url, "/models");
+    let req_builder =
+        apply_openai_auth(client.get(&endpoint), ctx, provider_label, allow_none_auth)?;
+
+    let resp = req_builder
+        .send()
+        .await
+        .map_err(|err| map_reqwest_error(provider_label, &err))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(map_upstream_http_status(provider_label, status, &body));
+    }
+
+    let parsed: OpenAiModelsListResponse = serde_json::from_str(&body).map_err(|_| {
+        CoreError::UpstreamError(format!(
+            "Upstream provider '{provider_label}' returned an invalid models catalog payload."
+        ))
+    })?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for item in parsed.data {
+        let id = item.id.trim().to_owned();
+        if id.is_empty() || id.len() > 200 || !seen.insert(id.clone()) {
+            continue;
+        }
+        models.push(DiscoveredModel {
+            display_name: id.clone(),
+            model_identifier: id,
+            context_window: item.context_window.filter(|&v| v > 0),
+            owned_by: item.owned_by.filter(|s| !s.trim().is_empty()),
+            already_registered: false,
+        });
+        if models.len() >= 500 {
+            break;
+        }
+    }
+
+    models.sort_by(|a, b| a.model_identifier.cmp(&b.model_identifier));
+    Ok(models)
 }

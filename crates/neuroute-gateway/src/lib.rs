@@ -3,25 +3,52 @@ pub mod auth;
 pub mod error;
 pub mod handlers;
 pub mod middleware;
+pub mod shutdown;
 pub mod v1;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::body::Body;
+use axum::extract::Extension;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::Router;
+use http::{HeaderValue, Method, Request};
 use neuroute_core::health::ReadinessChecker;
+use neuroute_core::observability::MetricsRecorder;
 use neuroute_core::services::{
     ApiKeyAdminService, AuditLogAdminService, AuthGatewayService, ChatGatewayService,
     IdentityAdminService, ModelAdminService, ProviderAdminService, RoutingPolicyAdminService,
-    UsageAdminService,
+    SettingsAdminService, UsageAdminService,
 };
+use neuroute_core::types::{RequestId, SecretString};
+use tower::ServiceExt;
 use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+pub use shutdown::{ActiveStreamGuard, ShutdownCoordinator, ShutdownHandle};
 
 /// Gateway-level security toggles injected from validated startup configuration.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
 pub struct GatewaySecurityOptions {
     pub require_api_key: bool,
     pub session_cookie_secure: bool,
+    pub metrics_enabled: bool,
+    pub metrics_bearer_token: Option<SecretString>,
+    pub dashboard_dir: Option<PathBuf>,
+}
+
+impl Default for GatewaySecurityOptions {
+    fn default() -> Self {
+        Self {
+            require_api_key: false,
+            session_cookie_secure: false,
+            metrics_enabled: true,
+            metrics_bearer_token: None,
+            dashboard_dir: None,
+        }
+    }
 }
 
 /// Shared application state injected into the Axum gateway router.
@@ -42,6 +69,9 @@ pub struct GatewayState {
     pub usage: Arc<dyn UsageAdminService>,
     pub audit_logs: Arc<dyn AuditLogAdminService>,
     pub identity: Arc<dyn IdentityAdminService>,
+    pub settings: Arc<dyn SettingsAdminService>,
+    pub metrics: Arc<dyn MetricsRecorder>,
+    pub shutdown: ShutdownHandle,
     pub security: GatewaySecurityOptions,
 }
 
@@ -61,11 +91,13 @@ pub fn build_router(state: GatewayState, request_body_limit_bytes: usize) -> Rou
         .route("/me", get(auth::me))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            auth::admin_rbac_middleware,
+            auth::session_auth_middleware,
         ));
 
     let auth_router = Router::new()
         .route("/login", post(auth::login))
+        .route("/setup-status", get(auth::setup_status))
+        .route("/setup", post(auth::first_run_setup))
         .merge(auth_protected_router);
 
     let admin_router = Router::new()
@@ -81,9 +113,14 @@ pub fn build_router(state: GatewayState, request_body_limit_bytes: usize) -> Rou
         )
         .route("/providers/{id}/test", post(admin::test_provider))
         .route(
+            "/providers/{id}/discover-models",
+            post(admin::discover_provider_models),
+        )
+        .route(
             "/models",
             get(admin::list_models).post(admin::register_model),
         )
+        .route("/models/batch", post(admin::batch_register_models))
         .route("/models/{id}", patch(admin::update_model))
         .route(
             "/routing-policies",
@@ -98,7 +135,16 @@ pub fn build_router(state: GatewayState, request_body_limit_bytes: usize) -> Rou
             get(admin::list_api_keys).post(admin::create_api_key),
         )
         .route("/api-keys/{id}", delete(admin::revoke_api_key))
+        .route("/playground/chat", post(admin::playground_chat))
+        .route(
+            "/settings",
+            get(admin::get_settings).patch(admin::update_settings),
+        )
+        .route("/config/export", get(admin::export_config))
+        .route("/config/import", post(admin::import_config))
         .route("/usage", get(admin::get_usage))
+        .route("/requests", get(admin::list_request_logs))
+        .route("/monitoring", get(admin::get_monitoring))
         .route("/audit-logs", get(admin::list_audit_logs))
         .route(
             "/organizations",
@@ -118,16 +164,70 @@ pub fn build_router(state: GatewayState, request_body_limit_bytes: usize) -> Rou
             auth::admin_rbac_middleware,
         ));
 
-    Router::new()
+    let dashboard_dir = state.security.dashboard_dir.clone();
+    let outer_state = state.clone();
+    let base_router = Router::new()
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
+        .route("/metrics", get(handlers::metrics))
         .nest("/v1", v1_router)
         .nest("/api/auth", auth_router)
         .nest("/api/admin", admin_router)
-        .fallback(handlers::not_found)
+        .route_layer(axum::middleware::from_fn(
+            middleware::capture_matched_route_middleware,
+        ));
+
+    let routed = if let Some(dir) = dashboard_dir {
+        let index_file = dir.join("index.html");
+        let serve_dir = ServeDir::new(dir).fallback(ServeFile::new(index_file));
+        base_router.fallback(
+            move |request_id: Extension<RequestId>, req: Request<Body>| {
+                let service = serve_dir.clone();
+                async move {
+                    let path = req.uri().path();
+                    let is_api_path = path == "/v1"
+                        || path.starts_with("/v1/")
+                        || path == "/api"
+                        || path.starts_with("/api/")
+                        || path == "/health"
+                        || path == "/ready"
+                        || path == "/metrics";
+                    let is_read_method = matches!(*req.method(), Method::GET | Method::HEAD);
+                    if is_api_path || !is_read_method {
+                        return handlers::not_found(request_id).await.into_response();
+                    }
+
+                    match service.oneshot(req).await {
+                        Ok(resp) => {
+                            let mut response: Response = resp.map(Body::new);
+                            response.headers_mut().insert(
+                                http::header::X_FRAME_OPTIONS,
+                                HeaderValue::from_static("DENY"),
+                            );
+                            response.headers_mut().insert(
+                                http::header::X_CONTENT_TYPE_OPTIONS,
+                                HeaderValue::from_static("nosniff"),
+                            );
+                            response.headers_mut().insert(
+                                http::header::REFERRER_POLICY,
+                                HeaderValue::from_static("strict-origin-when-cross-origin"),
+                            );
+                            response
+                        }
+                        Err(_) => handlers::not_found(request_id).await.into_response(),
+                    }
+                }
+            },
+        )
+    } else {
+        base_router.fallback(handlers::not_found)
+    };
+
+    routed
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(request_body_limit_bytes))
-        .layer(axum::middleware::from_fn(
+        .layer(axum::middleware::from_fn_with_state(
+            outer_state,
             middleware::request_id_and_trace_middleware,
         ))
 }
@@ -147,9 +247,9 @@ mod tests {
     use neuroute_core::auth::{
         ApiKeyFilter, ApiKeyScopeConstraints, ApiKeyView, AuthPrincipal, AuthScheme,
         AuthenticatedApiKey, CreateApiKeyCommand, CreateOrganizationCommand, CreateProjectCommand,
-        CreateUserCommand, CreatedApiKey, LoginCommand, LoginResult, OrganizationMemberView,
-        OrganizationView, Permission, ProjectView, RateLimitDecision, Role,
-        UpsertOrganizationMemberCommand, UserView,
+        CreateUserCommand, CreatedApiKey, FirstRunSetupCommand, LoginCommand, LoginResult,
+        OrganizationMemberView, OrganizationView, Permission, ProjectView, RateLimitDecision, Role,
+        SetupStatus, UpsertOrganizationMemberCommand, UserView,
     };
     use neuroute_core::chat::{
         ChatChoice, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionRequest,
@@ -159,19 +259,24 @@ mod tests {
     use neuroute_core::error::CoreError;
     use neuroute_core::health::{DependencyCheck, ReadinessReport};
     use neuroute_core::model::{
-        ModelCapabilities, ModelFilter, ModelStatus, ModelView, RegisterModelCommand,
-        UpdateModelCommand,
+        BatchRegisterModelsCommand, BatchRegisterModelsResult, ModelCapabilities, ModelFilter,
+        ModelStatus, ModelView, RegisterModelCommand, UpdateModelCommand,
     };
+    use neuroute_core::observability::NoopMetricsRecorder;
     use neuroute_core::provider::{
-        AuthType, ConnectionTestResult, CreateProviderCommand, DeleteProviderOutcome, ProviderType,
-        ProviderView, UpdateProviderCommand,
+        AuthType, ConnectionTestResult, CreateProviderCommand, DeleteProviderOutcome,
+        ModelDiscoveryResult, ProviderType, ProviderView, UpdateProviderCommand,
     };
     use neuroute_core::routing::{
         CreateRoutingPolicyCommand, RequestRoutingOptions, RoutingPolicyView,
         UpdateRoutingPolicyCommand, DEFAULT_ORG_ID, DEFAULT_PROJECT_ID,
     };
+    use neuroute_core::settings::InMemorySettingsService;
     use neuroute_core::types::{CapabilityState, ProviderHealthStatus, RequestId, SecretString};
-    use neuroute_core::usage::{UsageFilter, UsageReport, UsageSummary};
+    use neuroute_core::usage::{
+        MonitoringSnapshot, RequestLogFilter, RequestLogView, UsageFilter, UsageReport,
+        UsageSummary,
+    };
     use serde_json::{json, Value};
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -260,6 +365,19 @@ mod tests {
                 checked_at: Utc::now(),
             })
         }
+
+        async fn discover_provider_models(
+            &self,
+            id: Uuid,
+            _request_id: &RequestId,
+        ) -> Result<ModelDiscoveryResult, CoreError> {
+            Ok(ModelDiscoveryResult {
+                provider_id: id,
+                provider_type: ProviderType::Openai,
+                discovered_at: Utc::now(),
+                models: vec![],
+            })
+        }
     }
 
     #[async_trait]
@@ -280,9 +398,21 @@ mod tests {
                 context_window: cmd.context_window,
                 capabilities: cmd.capabilities,
                 status: cmd.status,
+                active_pricing: None,
                 created_at: now,
                 updated_at: now,
             })
+        }
+
+        async fn batch_register_models(
+            &self,
+            command: BatchRegisterModelsCommand,
+        ) -> Result<BatchRegisterModelsResult, CoreError> {
+            let mut result = BatchRegisterModelsResult::default();
+            for item in command.models {
+                result.created.push(self.register_model(item).await?);
+            }
+            Ok(result)
         }
 
         async fn update_model(
@@ -355,6 +485,7 @@ mod tests {
                     ..ModelCapabilities::default()
                 },
                 status: ModelStatus::Enabled,
+                active_pricing: None,
                 created_at: now,
                 updated_at: now,
             }])
@@ -509,6 +640,7 @@ mod tests {
             _session_cookie: Option<&str>,
             _csrf_header: Option<&str>,
             _is_mutating: bool,
+            require_explicit_credential: bool,
             ip_address: Option<String>,
         ) -> Result<AuthPrincipal, CoreError> {
             match &self.admin_token {
@@ -523,6 +655,7 @@ mod tests {
                             project_id: None,
                             api_key_id: None,
                             session_id: None,
+                            csrf_token: None,
                             scopes: vec!["*".to_owned()],
                             ip_address,
                         })
@@ -536,6 +669,7 @@ mod tests {
                             project_id: None,
                             api_key_id: None,
                             session_id: Some(Uuid::new_v4()),
+                            csrf_token: None,
                             scopes: vec![],
                             ip_address,
                         })
@@ -545,7 +679,7 @@ mod tests {
                         ))
                     }
                 }
-                None => Ok(AuthPrincipal {
+                None if !require_explicit_credential => Ok(AuthPrincipal {
                     scheme: AuthScheme::DevUnauthenticated,
                     role: Role::SystemAdmin,
                     actor_user_id: None,
@@ -554,9 +688,13 @@ mod tests {
                     project_id: None,
                     api_key_id: None,
                     session_id: None,
+                    csrf_token: None,
                     scopes: vec!["*".to_owned()],
                     ip_address,
                 }),
+                None => Err(CoreError::Unauthorized(
+                    "Valid administrator credentials are required.".to_owned(),
+                )),
             }
         }
 
@@ -598,6 +736,21 @@ mod tests {
 
         fn permissions_for(&self, _principal: &AuthPrincipal) -> Vec<&'static str> {
             vec!["providers:read"]
+        }
+
+        async fn setup_status(&self) -> Result<SetupStatus, CoreError> {
+            Ok(SetupStatus {
+                setup_required: false,
+            })
+        }
+
+        async fn complete_first_run_setup(
+            &self,
+            _command: FirstRunSetupCommand,
+            _ip_address: Option<String>,
+            _user_agent: Option<String>,
+        ) -> Result<LoginResult, CoreError> {
+            Err(CoreError::Conflict("Already initialized".to_owned()))
         }
     }
 
@@ -657,6 +810,25 @@ mod tests {
 
         async fn export_usage_csv(&self, _filter: &UsageFilter) -> Result<String, CoreError> {
             Ok("id,request_id\n".to_owned())
+        }
+
+        async fn list_request_logs(
+            &self,
+            _filter: &RequestLogFilter,
+        ) -> Result<Vec<RequestLogView>, CoreError> {
+            Ok(vec![])
+        }
+
+        async fn get_monitoring_snapshot(
+            &self,
+            _org_scope: Option<Uuid>,
+            _limit: i64,
+        ) -> Result<MonitoringSnapshot, CoreError> {
+            Ok(MonitoringSnapshot {
+                provider_health: vec![],
+                recent_routing_decisions: vec![],
+                recent_failovers: vec![],
+            })
         }
     }
 
@@ -778,7 +950,7 @@ mod tests {
         });
         build_router(
             GatewayState {
-                service_version: "0.4.0".to_owned(),
+                service_version: "0.5.0".to_owned(),
                 readiness: svc.clone(),
                 providers: svc.clone(),
                 models: svc.clone(),
@@ -789,9 +961,15 @@ mod tests {
                 usage: svc.clone(),
                 audit_logs: svc.clone(),
                 identity: svc,
+                settings: Arc::new(InMemorySettingsService::default()),
+                metrics: Arc::new(NoopMetricsRecorder),
+                shutdown: ShutdownCoordinator::default().handle(),
                 security: GatewaySecurityOptions {
                     require_api_key,
                     session_cookie_secure: false,
+                    metrics_enabled: true,
+                    metrics_bearer_token: None,
+                    dashboard_dir: None,
                 },
             },
             1024 * 1024,
@@ -822,7 +1000,7 @@ mod tests {
         let body = json_body(resp).await;
         assert_eq!(body["status"], "ok");
         assert_eq!(body["service"], "neuroute");
-        assert_eq!(body["version"], "0.4.0");
+        assert_eq!(body["version"], "0.5.0");
     }
 
     #[tokio::test]
@@ -1145,5 +1323,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(audit_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_exports_prometheus_and_enforces_optional_bearer_token() {
+        let svc = Arc::new(MockServices {
+            db_up: true,
+            admin_token: None,
+            rate_limit_hits: AtomicU32::new(0),
+            rate_limit_max: 100,
+        });
+        let prom = Arc::new(neuroute_observability::PrometheusMetrics::try_new().unwrap());
+        let shutdown = ShutdownCoordinator::new(prom.clone());
+        let app = build_router(
+            GatewayState {
+                service_version: "0.8.0".to_owned(),
+                readiness: svc.clone(),
+                providers: svc.clone(),
+                models: svc.clone(),
+                routing_policies: svc.clone(),
+                chat: svc.clone(),
+                auth: svc.clone(),
+                api_keys: svc.clone(),
+                usage: svc.clone(),
+                audit_logs: svc.clone(),
+                identity: svc,
+                settings: Arc::new(InMemorySettingsService::default()),
+                metrics: prom.clone(),
+                shutdown: shutdown.handle(),
+                security: GatewaySecurityOptions {
+                    require_api_key: false,
+                    session_cookie_secure: false,
+                    metrics_enabled: true,
+                    metrics_bearer_token: Some(SecretString::new("metrics-secret-token-123456")),
+                    dashboard_dir: None,
+                },
+            },
+            1024 * 1024,
+        );
+
+        // Hit /health to populate route metrics
+        let h = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::OK);
+
+        // Unauthorized /metrics request rejected
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized /metrics request returns Prometheus text exposition with matched route label
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", "Bearer metrics-secret-token-123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let text =
+            String::from_utf8(ok.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(text.contains("neuroute_http_requests_total"));
+        assert!(text.contains("route=\"/health\""));
+        assert!(text.contains("neuroute_http_errors_total"));
+
+        // Draining flips /ready to 503 while /health remains 200
+        shutdown.begin_drain();
+        let ready_draining = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ready_json = json_body(ready_draining).await;
+        assert_eq!(ready_json["status"], "draining");
+
+        let health_still_ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_still_ok.status(), StatusCode::OK);
     }
 }

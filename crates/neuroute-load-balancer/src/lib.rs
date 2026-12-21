@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use neuroute_core::error::CoreError;
 use uuid::Uuid;
@@ -42,7 +42,7 @@ impl Drop for ConnectionLease {
 /// concurrency limits with backpressure (`NR-SRS-001 §4.6`).
 #[derive(Debug)]
 pub struct LoadBalancer {
-    max_concurrency_per_provider: Option<usize>,
+    max_concurrency_per_provider: RwLock<Option<usize>>,
     rr_counters: Mutex<HashMap<String, Arc<AtomicUsize>>>,
     in_flight: Mutex<HashMap<Uuid, Arc<AtomicUsize>>>,
 }
@@ -57,10 +57,28 @@ impl LoadBalancer {
     #[must_use]
     pub fn new(max_concurrency_per_provider: Option<usize>) -> Self {
         Self {
-            max_concurrency_per_provider,
+            max_concurrency_per_provider: RwLock::new(max_concurrency_per_provider),
             rr_counters: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Hot-reloads the per-provider concurrency cap without disturbing active in-flight leases (`v1.1.0`).
+    pub fn set_max_concurrency(&self, max_concurrency_per_provider: Option<usize>) {
+        let mut guard = self
+            .max_concurrency_per_provider
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = max_concurrency_per_provider;
+    }
+
+    /// Returns the currently active per-provider concurrency cap.
+    #[must_use]
+    pub fn max_concurrency(&self) -> Option<usize> {
+        *self
+            .max_concurrency_per_provider
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn counter_for_key(&self, key: &str) -> Arc<AtomicUsize> {
@@ -140,7 +158,7 @@ impl LoadBalancer {
     /// Returns `true` if `provider_id` has reached the configured concurrency limit (`FR-LB-004`).
     #[must_use]
     pub fn is_at_capacity(&self, provider_id: Uuid) -> bool {
-        self.max_concurrency_per_provider
+        self.max_concurrency()
             .is_some_and(|limit| self.active_connections(provider_id) >= limit)
     }
 
@@ -151,7 +169,7 @@ impl LoadBalancer {
     /// Returns [`CoreError::RateLimited`] when the provider concurrency limit is reached.
     pub fn try_acquire_lease(&self, provider_id: Uuid) -> Result<ConnectionLease, CoreError> {
         let counter = self.in_flight_counter(provider_id);
-        match self.max_concurrency_per_provider {
+        match self.max_concurrency() {
             Some(limit) => {
                 let mut current = counter.load(Ordering::Acquire);
                 loop {

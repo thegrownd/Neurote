@@ -529,4 +529,94 @@ impl AuthRepository for DatabasePool {
             .map_err(|e| map_db_err("revoke session", e))?;
         Ok(())
     }
+
+    async fn count_users(&self) -> Result<i64, CoreError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(self.inner())
+            .await
+            .map_err(|e| map_db_err("count users", e))?;
+        Ok(count)
+    }
+
+    async fn bootstrap_first_admin_user(
+        &self,
+        id: Uuid,
+        email: &str,
+        password_hash: &str,
+        display_name: &str,
+        default_org_name: Option<&str>,
+    ) -> Result<UserView, CoreError> {
+        let mut tx = self
+            .inner()
+            .begin()
+            .await
+            .map_err(|e| map_db_err("begin first-run admin transaction", e))?;
+
+        // Serialize concurrent first-run setup calls atomically in PostgreSQL.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(7_382_910_001_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("acquire first-run setup advisory lock", e))?;
+
+        let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err("count users during first-run setup", e))?;
+
+        if existing_count > 0 {
+            return Err(CoreError::Conflict(
+                "Initial administrator setup has already been completed.".to_owned(),
+            ));
+        }
+
+        if let Some(org_name) = default_org_name.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query("UPDATE organizations SET name = $1, updated_at = NOW() WHERE id = $2")
+                .bind(org_name)
+                .bind(neuroute_core::routing::DEFAULT_ORG_ID)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err("update default organization name during setup", e))?;
+        }
+
+        let row = sqlx::query(
+            r"
+            INSERT INTO users (id, email, password_hash, display_name, status, is_system_admin)
+            VALUES ($1, $2, $3, $4, 'active', TRUE)
+            RETURNING id, email, display_name, status, is_system_admin, created_at, updated_at
+            ",
+        )
+        .bind(id)
+        .bind(email.trim().to_ascii_lowercase())
+        .bind(password_hash)
+        .bind(display_name.trim())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("create initial system admin user", e))?;
+
+        let user = row_to_user_view(&row)?;
+
+        // Also link the initial admin to the default organization when present.
+        sqlx::query(
+            r"
+            INSERT INTO organization_members (id, organization_id, user_id, role)
+            SELECT $1, id, $2, 'org_admin'
+            FROM organizations
+            WHERE id = $3
+            ON CONFLICT (organization_id, user_id) DO NOTHING
+            ",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user.id)
+        .bind(neuroute_core::routing::DEFAULT_ORG_ID)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err("link initial admin to default org", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err("commit first-run admin transaction", e))?;
+
+        Ok(user)
+    }
 }

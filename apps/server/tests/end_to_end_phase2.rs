@@ -8,9 +8,10 @@ use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use neuroute_auth::{AuthService, AuthServiceConfig, RateLimiter};
 use neuroute_core::failover::{CircuitBreakerConfig, RetryPolicy};
+use neuroute_core::observability::NoopMetricsRecorder;
 use neuroute_core::types::SecretString;
 use neuroute_failover::{CircuitBreakerRegistry, RoutedExecutionService};
-use neuroute_gateway::{build_router, GatewaySecurityOptions, GatewayState};
+use neuroute_gateway::{build_router, GatewaySecurityOptions, GatewayState, ShutdownCoordinator};
 use neuroute_load_balancer::{LatencyTracker, LoadBalancer};
 use neuroute_providers::{
     MasterKeyRing, ProviderRegistry, ProviderRuntimeService, SsrfPolicy, UPSTREAM_REQUEST_ID_HEADER,
@@ -123,6 +124,9 @@ async fn end_to_end_provider_encryption_model_registry_and_streaming() {
             usage: usage_svc.clone(),
             audit_logs: auth_svc.clone(),
             identity: auth_svc.clone(),
+            settings: Arc::new(neuroute_core::settings::InMemorySettingsService::default()),
+            metrics: Arc::new(NoopMetricsRecorder),
+            shutdown: ShutdownCoordinator::default().handle(),
             security: GatewaySecurityOptions::default(),
         },
         2 * 1024 * 1024,
@@ -214,6 +218,9 @@ async fn end_to_end_provider_encryption_model_registry_and_streaming() {
             usage: usage_svc,
             audit_logs: auth_svc.clone(),
             identity: auth_svc,
+            settings: Arc::new(neuroute_core::settings::InMemorySettingsService::default()),
+            metrics: Arc::new(NoopMetricsRecorder),
+            shutdown: ShutdownCoordinator::default().handle(),
             security: GatewaySecurityOptions::default(),
         },
         2 * 1024 * 1024,

@@ -10,13 +10,15 @@ use neuroute_core::chat::{
 use neuroute_core::error::CoreError;
 use neuroute_core::failover::UpstreamExecutor;
 use neuroute_core::model::{
+    BatchModelFailure, BatchModelSkipped, BatchRegisterModelsCommand, BatchRegisterModelsResult,
     ModelFilter, ModelRepository, ModelView, RegisterModelCommand, ResolvedModelTarget,
     UpdateModelCommand,
 };
 use neuroute_core::provider::{
     AuthType, ConnectionTestResult, CreateProviderCommand, DeleteProviderOutcome,
-    NewEncryptedCredential, NewProviderHealthEvent, NewProviderRecord, ProviderCallContext,
-    ProviderPatch, ProviderRepository, ProviderType, ProviderView, UpdateProviderCommand,
+    ModelDiscoveryResult, NewEncryptedCredential, NewProviderHealthEvent, NewProviderRecord,
+    ProviderCallContext, ProviderPatch, ProviderRepository, ProviderType, ProviderView,
+    UpdateProviderCommand,
 };
 use neuroute_core::routing::RequestRoutingOptions;
 use neuroute_core::services::{ChatGatewayService, ModelAdminService, ProviderAdminService};
@@ -484,6 +486,60 @@ impl ProviderAdminService for ProviderRuntimeService {
 
         Ok(result)
     }
+
+    async fn discover_provider_models(
+        &self,
+        id: Uuid,
+        request_id: &RequestId,
+    ) -> Result<ModelDiscoveryResult, CoreError> {
+        let provider = self.get_provider(id).await?;
+        let endpoint = self
+            .ssrf_policy
+            .validate_and_resolve(&provider.base_url)
+            .await?;
+        let timeout_ms = u64::try_from(provider.timeout_ms).unwrap_or(30_000);
+        let client = endpoint.build_http_client(Duration::from_millis(timeout_ms))?;
+
+        let credential = self
+            .decrypt_provider_credential(provider.id, provider.auth_type)
+            .await?;
+        let adapter = self.registry.get(provider.provider_type)?;
+
+        let ctx = ProviderCallContext {
+            request_id: request_id.clone(),
+            provider_id: provider.id,
+            provider_slug: provider.slug.clone(),
+            base_url: provider.base_url.clone(),
+            auth_type: provider.auth_type,
+            timeout_ms,
+            credential,
+        };
+
+        let mut models = adapter.discover_models(&client, &ctx).await?;
+        let existing = self
+            .model_repo
+            .list(&ModelFilter {
+                provider_id: Some(provider.id),
+                status: None,
+            })
+            .await?;
+        let existing_ids: std::collections::HashSet<String> = existing
+            .into_iter()
+            .map(|m| m.model_identifier.to_ascii_lowercase())
+            .collect();
+
+        for item in &mut models {
+            item.already_registered =
+                existing_ids.contains(&item.model_identifier.to_ascii_lowercase());
+        }
+
+        Ok(ModelDiscoveryResult {
+            provider_id: provider.id,
+            provider_type: provider.provider_type,
+            discovered_at: Utc::now(),
+            models,
+        })
+    }
 }
 
 #[async_trait]
@@ -515,6 +571,46 @@ impl ModelAdminService for ProviderRuntimeService {
         let _ = self.get_provider(command.provider_id).await?;
 
         self.model_repo.register(Uuid::new_v4(), &command).await
+    }
+
+    async fn batch_register_models(
+        &self,
+        command: BatchRegisterModelsCommand,
+    ) -> Result<BatchRegisterModelsResult, CoreError> {
+        if command.models.is_empty() {
+            return Err(CoreError::InvalidRequest(
+                "At least one model must be provided for batch registration.".to_owned(),
+            ));
+        }
+        if command.models.len() > 100 {
+            return Err(CoreError::InvalidRequest(
+                "Batch model registration supports at most 100 models per request.".to_owned(),
+            ));
+        }
+
+        let mut result = BatchRegisterModelsResult::default();
+        for item in command.models {
+            let provider_id = item.provider_id;
+            let model_identifier = item.model_identifier.clone();
+            match self.register_model(item).await {
+                Ok(created) => result.created.push(created),
+                Err(CoreError::Conflict(msg)) if command.skip_existing => {
+                    result.skipped.push(BatchModelSkipped {
+                        provider_id,
+                        model_identifier,
+                        reason: msg,
+                    });
+                }
+                Err(err) => {
+                    result.failed.push(BatchModelFailure {
+                        provider_id,
+                        model_identifier,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(result)
     }
 
     async fn update_model(

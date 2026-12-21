@@ -1,5 +1,5 @@
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -12,9 +12,11 @@ use neuroute_core::chat::{
 };
 use neuroute_core::error::{CoreError, ErrorCode};
 use neuroute_core::failover::{
-    FailoverAction, FailoverEvent, FailureClass, RetryPolicy, UpstreamExecutor,
+    CircuitBreakerConfig, FailoverAction, FailoverEvent, FailureClass, RetryPolicy,
+    UpstreamExecutor,
 };
 use neuroute_core::model::{ModelRepository, ModelView};
+use neuroute_core::observability::{MetricsRecorder, NoopMetricsRecorder};
 use neuroute_core::routing::{
     CreateRoutingPolicyCommand, RequestRoutingOptions, RoutingPolicyRepository, RoutingPolicyView,
     UpdateRoutingPolicyCommand, DEFAULT_PROJECT_ID,
@@ -24,6 +26,7 @@ use neuroute_core::types::RequestId;
 use neuroute_core::usage::{CompletedRequestEvent, RequestStatus, UsageRecorder};
 use neuroute_load_balancer::{ConnectionLease, LatencyTracker, LoadBalancer};
 use neuroute_router::{ExecutionPlan, PlannedTarget, RoutingEngine};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::circuit_breaker::CircuitBreakerRegistry;
@@ -165,8 +168,10 @@ pub struct RoutedExecutionService {
     latency_tracker: Arc<LatencyTracker>,
     circuit_breaker: Arc<CircuitBreakerRegistry>,
     router: RoutingEngine,
-    retry_policy: RetryPolicy,
+    retry_policy: Arc<RwLock<RetryPolicy>>,
+    default_routing_policy_id: Arc<RwLock<Option<Uuid>>>,
     usage_recorder: Option<Arc<dyn UsageRecorder>>,
+    metrics: Arc<dyn MetricsRecorder>,
 }
 
 impl RoutedExecutionService {
@@ -189,9 +194,52 @@ impl RoutedExecutionService {
             latency_tracker,
             circuit_breaker,
             router: RoutingEngine,
-            retry_policy,
+            retry_policy: Arc::new(RwLock::new(retry_policy)),
+            default_routing_policy_id: Arc::new(RwLock::new(None)),
             usage_recorder: None,
+            metrics: Arc::new(NoopMetricsRecorder),
         }
+    }
+
+    /// Hot-reloads retry, circuit breaker, concurrency, and default routing policy settings live (`v1.1.0`).
+    pub fn apply_runtime_settings(
+        &self,
+        retry_policy: RetryPolicy,
+        cb_config: CircuitBreakerConfig,
+        provider_max_concurrency: Option<usize>,
+        default_routing_policy_id: Option<Uuid>,
+    ) {
+        {
+            let mut guard = self
+                .retry_policy
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = retry_policy;
+        }
+        {
+            let mut guard = self
+                .default_routing_policy_id
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = default_routing_policy_id;
+        }
+        self.circuit_breaker.update_config(cb_config);
+        self.load_balancer
+            .set_max_concurrency(provider_max_concurrency);
+    }
+
+    fn current_retry_policy(&self) -> RetryPolicy {
+        *self
+            .retry_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current_default_policy_id(&self) -> Option<Uuid> {
+        *self
+            .default_routing_policy_id
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Attaches an asynchronous [`UsageRecorder`] without coupling `neuroute-failover` to concrete
@@ -199,6 +247,14 @@ impl RoutedExecutionService {
     #[must_use]
     pub fn with_usage_recorder(mut self, recorder: Arc<dyn UsageRecorder>) -> Self {
         self.usage_recorder = Some(recorder);
+        self
+    }
+
+    /// Attaches a [`MetricsRecorder`] for routing, provider latency, and failover telemetry
+    /// (`FR-OBS-002`, `SRS §3.5`).
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<dyn MetricsRecorder>) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -224,7 +280,14 @@ impl RoutedExecutionService {
                     })?;
                 Some(found)
             }
-            _ => None,
+            _ => match self.current_default_policy_id() {
+                Some(default_id) => self
+                    .routing_repo
+                    .get_policy_by_id(default_id)
+                    .await?
+                    .filter(|p| p.status.is_active()),
+                None => None,
+            },
         };
 
         let mut candidates = self.routing_repo.list_routing_candidates().await?;
@@ -238,15 +301,27 @@ impl RoutedExecutionService {
         }
 
         let open_circuits = self.circuit_breaker.open_providers();
-        let eval = self.router.evaluate(
-            request_id,
-            request,
-            routing,
-            policy.as_ref(),
-            candidates,
-            &open_circuits,
-            &self.load_balancer,
-        );
+        let eval = {
+            let route_span = tracing::info_span!(
+                "routing.evaluate",
+                request_id = %request_id,
+                requested_model = %request.model.trim(),
+                candidate_count = candidates.len(),
+            );
+            let _entered = route_span.enter();
+            self.router.evaluate(
+                request_id,
+                request,
+                routing,
+                policy.as_ref(),
+                candidates,
+                &open_circuits,
+                &self.load_balancer,
+            )
+        };
+
+        self.metrics
+            .record_routing_decision(eval.trace.strategy.as_str(), eval.trace.outcome.as_str());
 
         // Always persist prompt-free, secret-free routing decision trace (FR-ROUTE-006, AC-019).
         if let Err(err) = self.routing_repo.record_routing_decision(&eval.trace).await {
@@ -261,6 +336,8 @@ impl RoutedExecutionService {
     }
 
     async fn persist_failover_event(&self, event: FailoverEvent) {
+        self.metrics
+            .record_failover_event(event.action.as_str(), event.failure_class.as_str());
         if let Err(err) = self.routing_repo.record_failover_event(&event).await {
             tracing::warn!(
                 request_id = %event.request_id,
@@ -401,6 +478,7 @@ impl ChatGatewayService for RoutedExecutionService {
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty());
 
+        let retry_policy = self.current_retry_policy();
         let targets = Self::build_target_sequence(plan);
         let mut last_error: Option<CoreError> = None;
         let mut last_target_ids: Option<(Uuid, Uuid)> = None;
@@ -412,7 +490,7 @@ impl ChatGatewayService for RoutedExecutionService {
             let model_id = planned.target.model.id;
             last_target_ids = Some((provider_id, model_id));
 
-            for local_attempt in 1..=self.retry_policy.max_attempts {
+            for local_attempt in 1..=retry_policy.max_attempts {
                 global_attempt += 1;
 
                 if !self.circuit_breaker.try_allow(provider_id) {
@@ -467,12 +545,30 @@ impl ChatGatewayService for RoutedExecutionService {
                 };
 
                 let start = Instant::now();
+                let provider_span = tracing::info_span!(
+                    "provider.execute",
+                    request_id = %request_id,
+                    provider = %planned.target.model.provider_slug,
+                    model = %planned.target.model.model_identifier,
+                    attempt = global_attempt,
+                    stream = false,
+                );
                 let result = self
                     .executor
                     .execute_chat(&planned.target, request_id, request.clone())
+                    .instrument(provider_span)
                     .await;
-                let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let elapsed = start.elapsed();
+                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                 drop(lease);
+
+                let outcome = if result.is_ok() { "ok" } else { "error" };
+                self.metrics.record_provider_call(
+                    &planned.target.model.provider_slug,
+                    &planned.target.model.model_identifier,
+                    outcome,
+                    elapsed.as_secs_f64(),
+                );
 
                 match result {
                     Ok(response) => {
@@ -511,7 +607,7 @@ impl ChatGatewayService for RoutedExecutionService {
                             failure_class,
                             has_side_effect_risk,
                             has_idempotency_key,
-                            &self.retry_policy,
+                            &retry_policy,
                             local_attempt,
                         ) {
                             RetryDecision::RetryAfter { backoff_ms } => {
@@ -538,7 +634,7 @@ impl ChatGatewayService for RoutedExecutionService {
                                         failure_class,
                                         has_side_effect_risk,
                                         has_idempotency_key,
-                                        &self.retry_policy,
+                                        &retry_policy,
                                     ) {
                                         self.persist_failover_event(FailoverEvent {
                                             id: Uuid::new_v4(),
@@ -668,6 +764,7 @@ impl ChatGatewayService for RoutedExecutionService {
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty());
 
+        let retry_policy = self.current_retry_policy();
         let targets = Self::build_target_sequence(plan);
         let mut last_error: Option<CoreError> = None;
         let mut last_target_ids: Option<(Uuid, Uuid)> = None;
@@ -680,7 +777,7 @@ impl ChatGatewayService for RoutedExecutionService {
             let model_id = planned.target.model.id;
             last_target_ids = Some((provider_id, model_id));
 
-            for local_attempt in 1..=self.retry_policy.max_attempts {
+            for local_attempt in 1..=retry_policy.max_attempts {
                 global_attempt += 1;
 
                 if !self.circuit_breaker.try_allow(provider_id) {
@@ -716,11 +813,29 @@ impl ChatGatewayService for RoutedExecutionService {
                 };
 
                 let start = Instant::now();
+                let provider_span = tracing::info_span!(
+                    "provider.execute",
+                    request_id = %request_id,
+                    provider = %planned.target.model.provider_slug,
+                    model = %planned.target.model.model_identifier,
+                    attempt = global_attempt,
+                    stream = true,
+                );
                 let result = self
                     .executor
                     .execute_chat_stream(&planned.target, request_id, request.clone())
+                    .instrument(provider_span)
                     .await;
-                let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let elapsed = start.elapsed();
+                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+
+                let outcome = if result.is_ok() { "ok" } else { "error" };
+                self.metrics.record_provider_call(
+                    &planned.target.model.provider_slug,
+                    &planned.target.model.model_identifier,
+                    outcome,
+                    elapsed.as_secs_f64(),
+                );
 
                 match result {
                     Ok(stream) => {
@@ -760,7 +875,7 @@ impl ChatGatewayService for RoutedExecutionService {
                             failure_class,
                             has_side_effect_risk,
                             has_idempotency_key,
-                            &self.retry_policy,
+                            &retry_policy,
                             local_attempt,
                         ) {
                             RetryDecision::RetryAfter { backoff_ms } => {
@@ -787,7 +902,7 @@ impl ChatGatewayService for RoutedExecutionService {
                                         failure_class,
                                         has_side_effect_risk,
                                         has_idempotency_key,
-                                        &self.retry_policy,
+                                        &retry_policy,
                                     ) {
                                         self.persist_failover_event(FailoverEvent {
                                             id: Uuid::new_v4(),

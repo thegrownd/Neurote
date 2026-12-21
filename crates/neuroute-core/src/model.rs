@@ -111,6 +111,16 @@ pub struct ModelPricingInput {
     pub source: Option<String>,
 }
 
+/// Active historical pricing snapshot displayed alongside a model (`FR-MOD-004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveModelPricing {
+    pub currency: String,
+    pub input_price_per_million: Option<Decimal>,
+    pub output_price_per_million: Option<Decimal>,
+    pub effective_from: DateTime<Utc>,
+    pub source: Option<String>,
+}
+
 /// Model Registry entry returned by Admin APIs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelView {
@@ -123,6 +133,8 @@ pub struct ModelView {
     pub context_window: Option<i64>,
     pub capabilities: ModelCapabilities,
     pub status: ModelStatus,
+    #[serde(default)]
+    pub active_pricing: Option<ActiveModelPricing>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -177,6 +189,42 @@ pub struct UpdateModelCommand {
 pub struct ModelFilter {
     pub provider_id: Option<Uuid>,
     pub status: Option<ModelStatus>,
+}
+
+/// Batch registration command for 1-click model catalog / auto-discovery import (`v1.1.0`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchRegisterModelsCommand {
+    pub models: Vec<RegisterModelCommand>,
+    #[serde(default = "default_true")]
+    pub skip_existing: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Model skipped during batch registration because it already existed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchModelSkipped {
+    pub provider_id: Uuid,
+    pub model_identifier: String,
+    pub reason: String,
+}
+
+/// Model that failed validation or persistence during batch registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchModelFailure {
+    pub provider_id: Uuid,
+    pub model_identifier: String,
+    pub error: String,
+}
+
+/// Summary returned by `POST /api/admin/models/batch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchRegisterModelsResult {
+    pub created: Vec<ModelView>,
+    pub skipped: Vec<BatchModelSkipped>,
+    pub failed: Vec<BatchModelFailure>,
 }
 
 /// Storage abstraction for Model Registry and historical pricing.

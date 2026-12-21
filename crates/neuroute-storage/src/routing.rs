@@ -182,6 +182,7 @@ fn row_to_routing_candidate(row: &PgRow) -> Result<RoutingCandidate, CoreError> 
         capabilities: serde_json::from_value::<ModelCapabilities>(capabilities_json)
             .map_err(|e| CoreError::Internal(format!("invalid capabilities JSON in DB: {e}")))?,
         status: ModelStatus::from_str(&model_status_raw).map_err(CoreError::Internal)?,
+        active_pricing: None,
         created_at: row
             .try_get("created_at")
             .map_err(|e| map_db_err("read candidate created_at", e))?,

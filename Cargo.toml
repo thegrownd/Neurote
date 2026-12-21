@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -51,7 +51,7 @@ neuroute-gateway = { path = "crates/neuroute-gateway" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
 axum = { version = "0.8", features = ["json", "tokio", "http1"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["limit", "trace"] }
+tower-http = { version = "0.6", features = ["limit", "trace", "fs"] }
 http = "1"
 http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2", "charset"] }
@@ -89,7 +89,14 @@ thiserror = "2"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+prometheus = { version = "0.13", default-features = false }
+opentelemetry = "0.27"
+opentelemetry_sdk = { version = "0.27", features = ["rt-tokio", "trace"] }
+opentelemetry-otlp = { version = "0.27", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls"] }
+opentelemetry-http = "0.27"
+tracing-opentelemetry = "0.28"
 
-# Testing
+# Testing & Benchmarking
+criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 tempfile = "3"
 wiremock = "0.6"

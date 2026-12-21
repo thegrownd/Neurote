@@ -17,14 +17,23 @@ chrono.workspace = true
 futures-util.workspace = true
 http.workspace = true
 neuroute-core.workspace = true
+neuroute-observability.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+tracing-opentelemetry.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+criterion.workspace = true
 http-body-util.workspace = true
-tokio.workspace = true
-tower.workspace = true
+uuid.workspace = true
+
+[[bench]]
+name = "gateway_overhead"
+harness = false
